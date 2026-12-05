@@ -2,7 +2,7 @@
 import tkinter as tk
 from tkinter import colorchooser, filedialog, messagebox
 from PIL import Image, ImageDraw
-
+# Author: Ździsław Dupensztyc
 class Paintira:
     def __init__(self, root):
         self.root = root
@@ -164,7 +164,7 @@ class Paintira:
             except Exception as e:
                 messagebox.showerror("Błąd", str(e))
 
-
+# Author: Ździsław Dupensztyc
 if __name__ == "__main__":
     root = tk.Tk()
     app = Paintira(root)
