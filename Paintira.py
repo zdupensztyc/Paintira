@@ -1,3 +1,4 @@
+# Author: Ździsław Dupensztyc
 import tkinter as tk
 from tkinter import ttk, colorchooser, filedialog, messagebox, simpledialog
 from PIL import (
@@ -11,8 +12,6 @@ import inspect
 import random
 from functools import lru_cache
 from types import SimpleNamespace
-# Author: Ździsław Dupensztyc
-
 BG = "#1a1a20"; WORK = "#202028"; PANEL = "#252530"
 BAR = "#26262f"; HEADER = "#2c2c38"; ACCENT = "#7aa2f7"
 ACCENT_DARK = "#5c8ae6"; TEXT = "#e6e6ef"; TEXT_DIM = "#8f8fa3"
@@ -35,7 +34,7 @@ ALT_MASK = 0x0008 | 0x20000
 
 CHECKER_TILE = 8
 CHECKER_PERIOD = CHECKER_TILE * 2
-MAX_STAMPS_PER_EVENT = 256
+MAX_STAMPS_PER_EVENT = 2048
 OVERLAY_CHOP = getattr(ImageChops, "overlay", None)
 
 BLEND_MODES = ["Normal", "Multiply", "Screen", "Overlay",
@@ -53,7 +52,6 @@ TOOL_HOTKEYS = {
     "u": "Magic Wand", "y": "Lasso",
 }
 
-
 def union_boxes(a, b):
     if a is None:
         return b
@@ -61,7 +59,6 @@ def union_boxes(a, b):
         return a
     return (min(a[0], b[0]), min(a[1], b[1]),
             max(a[2], b[2]), max(a[3], b[3]))
-
 
 class ScrollableFrame(tk.Frame):
     def __init__(self, parent, bg=PANEL):
@@ -98,7 +95,6 @@ class ScrollableFrame(tk.Frame):
             amount = -1 if event.num == 4 else 1
         self.canvas.yview_scroll(amount, "units")
 
-
 @lru_cache(maxsize=4)
 def make_color_wheel_image(size=WHEEL_SIZE):
     image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
@@ -115,7 +111,6 @@ def make_color_wheel_image(size=WHEEL_SIZE):
                 r, g, b = colorsys.hsv_to_rgb(hue, saturation, 1.0)
                 pixels[x, y] = (int(r * 255), int(g * 255), int(b * 255), 255)
     return image
-
 
 class Paintira:
     def __init__(self, root):
@@ -215,7 +210,8 @@ class Paintira:
         self._zoom_busy = False
         self._opacity_busy = False
         self._opacity_before = None
-        self.max_display_pixels = 24_000_000
+        self.max_display_pixels = 8_000_000
+        self.display_tile_size = 384
 
         self.recent_colors = []
         self.recent_swatches = []
@@ -254,7 +250,7 @@ class Paintira:
         self.show_cursor_var = tk.BooleanVar(value=True)
         self.max_mp_var = tk.IntVar(value=8)
         self.history_limit_var = tk.IntVar(value=20)
-        self.frame_delay_var = tk.IntVar(value=33)
+        self.frame_delay_var = tk.IntVar(value=8)
         self.perf_info_var = tk.StringVar(value="")
 
         self.brush_shape_var = tk.StringVar(value="Round")
@@ -620,15 +616,6 @@ class Paintira:
             ("Strengthen", "Strengthen"),
         ]:
             m.add_command(label=label, command=lambda e=effect: self.apply_effect(e))
-
-        m = tk.Menu(menubar, tearoff=0, bg=PANEL, fg=TEXT)
-        menubar.add_cascade(label="AI Tools", menu=m)
-        m.add_command(label="AI Tools... (w przygotowaniu)",
-                      command=lambda: messagebox.showinfo(
-                          "AI Tools",
-                          "Integracja AI będzie dostępna w kolejnej wersji.\n"
-                          "Plan: generowanie obrazów, usuwanie tła, upscaling, "
-                          "detekcja elementów i automatyczne poprawki."))
 
     def build_main_toolbar(self):
         bar = tk.Frame(self.root, bg=BAR, height=48)
@@ -1124,20 +1111,24 @@ class Paintira:
         row = tk.Frame(body, bg=PANEL)
         row.pack(fill="x", padx=10, pady=3)
         tk.Label(row, text="Typ:", bg=PANEL, fg=TEXT, width=12, anchor="w").pack(side="left")
-        ttk.Combobox(row, values=["Blur", "Brush", "Gradient"], state="readonly",
+        ttk.Combobox(row, values=["Blur", "Brush", "Gradient", "Sharpen",
+                                  "Grayscale", "Invert", "Sepia"], state="readonly",
                      textvariable=self.workflow_type_var, width=12).pack(side="left", padx=3)
         ttk.Button(body, text="Wykonaj", command=self.run_workflow).pack(fill="x", padx=10, pady=3)
 
     def run_workflow(self):
-        kind = self.workflow_type_var.get()
-        if kind == "Blur":
-            self.apply_effect("Gaussian Blur...")
-        elif kind == "Brush":
-            self.flat_button(self.root, "Brak interakcji pędzla w workflow",
-                             lambda: None).pack_forget()
-            messagebox.showinfo("Workflow", "Pędzel: użyj narzędzia pędzla z panelu.")
-        else:
-            self.apply_effect("Gradient")
+        actions = {
+            "Blur": lambda: self.apply_effect("Gaussian Blur..."),
+            "Brush": lambda: self.select_tool("Brush"),
+            "Gradient": lambda: self.select_tool("Gradient"),
+            "Sharpen": lambda: self.apply_effect("Sharpen"),
+            "Grayscale": lambda: self.apply_effect("Grayscale"),
+            "Invert": lambda: self.apply_effect("Invert"),
+            "Sepia": lambda: self.apply_effect("Sepia"),
+        }
+        action = actions.get(self.workflow_type_var.get())
+        if action:
+            action()
 
     def build_performance_section(self, parent):
         body = self.make_section(parent, "PERFORMANCE")
@@ -1527,6 +1518,7 @@ class Paintira:
         except (ValueError, tk.TclError):
             step = 32 * self.zoom
         w, h = self.display_size
+        step = max(step, max(w, h, 1) / 350.0)
         x = 0.0
         while x <= w:
             self.canvas.create_line(x, 0, x, h, fill="#3a3a48",
@@ -1596,7 +1588,7 @@ class Paintira:
         except Exception:
             self.rebuild_display()
 
-    def update_display_region(self, box):
+    def update_display_region(self, box, raise_overlay=True):
         if self.display_rgb is None or self.tk_image is None:
             self.rebuild_display()
             return
@@ -1612,23 +1604,27 @@ class Paintira:
         if sx1 <= sx0 or sy1 <= sy0:
             return
 
-        patch = Image.new("RGBA", (x1 - x0, y1 - y0), (0, 0, 0, 0))
+        target_size = (sx1 - sx0, sy1 - sy0)
+        patch = Image.new("RGBA", target_size, (0, 0, 0, 0))
+        resample = self.resample_for_zoom()
+        source_box = (x0, y0, x1, y1)
         for layer in self.layers:
             if not layer["visible"]:
                 continue
-            crop = layer["image"].crop((x0, y0, x1, y1))
-            self._compose_layer_over(patch, crop,
+            raw = layer["image"]
+            scaled_crop = raw if raw.size == target_size and source_box == (0, 0, self.workspace_width, self.workspace_height) else raw.resize(
+                target_size, resample, box=source_box
+            )
+            self._compose_layer_over(patch, scaled_crop,
                                      int(layer.get("opacity", 255)),
                                      layer.get("mode", "Normal"))
 
-        target_size = (sx1 - sx0, sy1 - sy0)
-        if patch.size != target_size:
-            patch = patch.resize(target_size, self.resample_for_zoom())
         checker = self.make_checker(target_size, (sx0, sy0))
         checker.paste(patch.convert("RGB"), mask=patch.getchannel("A"))
         self.display_rgb.paste(checker, (sx0, sy0))
         self.paste_tk_image(checker, (sx0, sy0, sx1, sy1))
-        self.raise_overlays()
+        if raise_overlay:
+            self.raise_overlays()
 
     def queue_display_update(self, box):
         if not box:
@@ -1654,10 +1650,10 @@ class Paintira:
         w = box[2] - box[0]
         h = box[3] - box[1]
         total = self.workspace_width * self.workspace_height
-        if total > 0 and w * h > total * 0.4:
+        if total > 0 and w * h > total * 0.88:
             self.rebuild_display()
-        else:
-            self.update_display_region(box)
+            return
+        self.update_display_region(box, raise_overlay=True)
 
     def cancel_pending_display(self):
         if self._pending_timer is not None:
@@ -1984,13 +1980,13 @@ class Paintira:
     def symmetry_points(self, cx, cy, mode):
         cx, cy = int(cx), int(cy)
         mx, my = self.workspace_width - 1 - cx, self.workspace_height - 1 - cy
-        points = {(cx, cy)}
+        points = [(cx, cy)]
         if mode in ("Mirror X", "Both", "Radial 4"):
-            points.add((mx, cy))
+            points.append((mx, cy))
         if mode in ("Mirror Y", "Both", "Radial 4"):
-            points.add((cx, my))
+            points.append((cx, my))
         if mode == "Radial 4":
-            points.add((mx, my))
+            points.append((mx, my))
         return points
 
     def stamp_bounds(self, cx, cy, size):
@@ -2118,46 +2114,51 @@ class Paintira:
         return dirty
 
     def apply_smudge_stamp(self, cx, cy, ctx):
-        if ctx["alpha"] == 0:
+        if ctx["alpha"] == 0 or ctx["strength"] == 0:
             return None
         layer = self.active_image()
+        previous = ctx.get("smudge_last", (cx, cy))
+        dx, dy = int(cx - previous[0]), int(cy - previous[1])
+        ctx["smudge_last"] = (cx, cy)
+        if dx == 0 and dy == 0:
+            return None
         dirty = None
+        full_mask = self.get_alpha_mask(ctx["size"], ctx["hardness"],
+                                        ctx["shape"], ctx["alpha"])
+        if ctx["strength"] < 100:
+            strength = int(ctx["strength"])
+            full_mask = full_mask.point(lambda p, k=strength: p * k // 100)
         for cl, ct, cr, cb, sub_l, sub_t in self._stamp_geometry(cx, cy, ctx):
-            r, g, b, _ = self.sample_pixel((cl + cr) // 2, (ct + cb) // 2)
-            alpha = max(1, int(ctx["alpha"] * ctx["strength"] // 100))
-            mask = self.get_alpha_mask(ctx["size"], ctx["hardness"],
-                                       ctx["shape"], alpha)
-            scaled = mask.crop((sub_l, sub_t, sub_l + (cr - cl), sub_t + (cb - ct)))
-            crop = layer.crop((cl, ct, cr, cb))
-            stamp = Image.new("RGBA", (cr - cl, cb - ct), (r, g, b, 0))
-            stamp.putalpha(scaled)
-            crop.alpha_composite(stamp)
-            layer.paste(crop, (cl, ct))
+            w, h = cr - cl, cb - ct
+            mask = full_mask.crop((sub_l, sub_t, sub_l + w, sub_t + h))
+            source = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            sx0, sy0 = max(0, cl - dx), max(0, ct - dy)
+            sx1, sy1 = min(self.workspace_width, cr - dx), min(self.workspace_height, cb - dy)
+            if sx1 > sx0 and sy1 > sy0:
+                sample = layer.crop((sx0, sy0, sx1, sy1))
+                source.paste(sample, (sx0 - (cl - dx), sy0 - (ct - dy)))
+            target = layer.crop((cl, ct, cr, cb))
+            layer.paste(Image.composite(source, target, mask), (cl, ct))
             dirty = union_boxes(dirty, (cl, ct, cr, cb))
         return dirty
 
     def apply_dodge_burn_stamp(self, cx, cy, ctx, dodge=True):
-        if ctx["alpha"] == 0:
+        if ctx["alpha"] == 0 or ctx["strength"] == 0:
             return None
         layer = self.active_image()
         dirty = None
+        full_mask = self.get_brush_mask(ctx["size"], ctx["hardness"], ctx["shape"])
+        amount = max(0, min(255, int(ctx["alpha"] * ctx["strength"] / 100)))
+        lut = ([255 - ((255 - p) * (255 - p) // 255) for p in range(256)]
+               if dodge else [p * p // 255 for p in range(256)])
         for cl, ct, cr, cb, sub_l, sub_t in self._stamp_geometry(cx, cy, ctx):
-            mask = self.get_alpha_mask(ctx["size"], ctx["hardness"],
-                                       ctx["shape"], ctx["alpha"])
-            scaled = mask.crop((sub_l, sub_t, sub_l + (cr - cl), sub_t + (cb - ct)))
-            scaled = scaled.point(lambda p, a=ctx["alpha"], k=ctx["strength"]:
-                                  p * a * k // 65025)
+            mask = full_mask.crop((sub_l, sub_t, sub_l + cr - cl, sub_t + cb - ct))
+            if amount < 255:
+                mask = mask.point(lambda p, a=amount: p * a // 255)
             crop = layer.crop((cl, ct, cr, cb))
-            rr, gg, bb, aa = crop.split()
-            if dodge:
-                rr = ImageChops.add(rr, scaled)
-                gg = ImageChops.add(gg, scaled)
-                bb = ImageChops.add(bb, scaled)
-            else:
-                rr = ImageChops.subtract(rr, scaled)
-                gg = ImageChops.subtract(gg, scaled)
-                bb = ImageChops.subtract(bb, scaled)
-            out = Image.merge("RGBA", (rr, gg, bb, aa))
+            r, g, b, alpha = crop.split()
+            adjusted = Image.merge("RGBA", (r.point(lut), g.point(lut), b.point(lut), alpha))
+            out = Image.composite(adjusted, crop, mask)
             layer.paste(out, (cl, ct))
             dirty = union_boxes(dirty, (cl, ct, cr, cb))
         return dirty
@@ -2167,15 +2168,19 @@ class Paintira:
             return None
         layer = self.active_image()
         dirty = None
-        radius = max(1, ctx["size"] // 12)
+        radius = max(1, min(24, ctx["size"] // 10))
+        full_mask = self.get_alpha_mask(ctx["size"], ctx["hardness"],
+                                        ctx["shape"], ctx["alpha"])
+        pad = radius * 2
         for cl, ct, cr, cb, sub_l, sub_t in self._stamp_geometry(cx, cy, ctx):
-            mask = self.get_alpha_mask(ctx["size"], ctx["hardness"],
-                                       ctx["shape"], ctx["alpha"])
-            amask = mask.crop((sub_l, sub_t, sub_l + (cr - cl), sub_t + (cb - ct)))
-            crop = layer.crop((cl, ct, cr, cb))
-            blurred = crop.filter(ImageFilter.GaussianBlur(radius))
-            out = Image.composite(blurred, crop, amask)
-            layer.paste(out, (cl, ct))
+            mask = full_mask.crop((sub_l, sub_t, sub_l + cr - cl, sub_t + cb - ct))
+            ex0, ey0 = max(0, cl - pad), max(0, ct - pad)
+            ex1, ey1 = min(self.workspace_width, cr + pad), min(self.workspace_height, cb + pad)
+            extended = layer.crop((ex0, ey0, ex1, ey1))
+            blurred = extended.filter(ImageFilter.GaussianBlur(radius))
+            blurred_core = blurred.crop((cl - ex0, ct - ey0, cr - ex0, cb - ey0))
+            original = layer.crop((cl, ct, cr, cb))
+            layer.paste(Image.composite(blurred_core, original, mask), (cl, ct))
             dirty = union_boxes(dirty, (cl, ct, cr, cb))
         return dirty
 
@@ -2207,12 +2212,14 @@ class Paintira:
         return dirty
 
     def _schedule_stroke(self, x, y):
-        self._pending_stroke = (x, y)
+        if self._pending_stroke is None:
+            self._pending_stroke = []
+        self._pending_stroke.append((x, y))
         if self._stroke_timer is None:
             try:
                 delay = max(0, int(self.frame_delay_var.get()))
             except (ValueError, tk.TclError):
-                delay = 33
+                delay = 16
             if delay == 0:
                 self._stroke_timer = self.root.after_idle(self._flush_stroke)
             else:
@@ -2220,27 +2227,36 @@ class Paintira:
 
     def _flush_stroke(self):
         self._stroke_timer = None
-        if self._pending_stroke is None or self._stroke_ctx is None:
+        if not self._pending_stroke or self._stroke_ctx is None:
             return
-        raw_x, raw_y = self._pending_stroke
-        self._pending_stroke = None
+        # Drain the complete batch in order. Never replace intermediate
+        # mouse/touch coordinates with only the newest event.
+        samples = self._pending_stroke
+        self._pending_stroke = []
         ctx = self._stroke_ctx
         smoothing = max(0, min(100, int(self.smooth_var.get()))) / 100.0
-        if smoothing > 0 and self.smooth_x is not None:
-            k = 1.0 - 0.85 * smoothing
-            x = int(round(self.smooth_x + (raw_x - self.smooth_x) * k))
-            y = int(round(self.smooth_y + (raw_y - self.smooth_y) * k))
-        else:
-            x, y = raw_x, raw_y
-        self.smooth_x, self.smooth_y = x, y
         dirty = None
-        if self._fast_line and (x != self.last_x or y != self.last_y):
-            dirty = self.fast_stroke_segment(self.last_x, self.last_y, x, y)
+
+        for raw_x, raw_y in samples:
+            if smoothing > 0 and self.smooth_x is not None:
+                k = 1.0 - 0.85 * smoothing
+                x = int(round(self.smooth_x + (raw_x - self.smooth_x) * k))
+                y = int(round(self.smooth_y + (raw_y - self.smooth_y) * k))
+            else:
+                x, y = raw_x, raw_y
+            self.smooth_x, self.smooth_y = x, y
+
+            if x == self.last_x and y == self.last_y:
+                continue
+            if self._fast_line:
+                segment_dirty = self.fast_stroke_segment(self.last_x, self.last_y, x, y)
+            else:
+                segment_dirty = self.stroke_segment(
+                    self.last_x, self.last_y, x, y, ctx, include_start=False
+                )
+            dirty = union_boxes(dirty, segment_dirty)
             self.last_x, self.last_y = x, y
-        else:
-            dirty = self.stroke_segment(self.last_x, self.last_y, x, y,
-                                        ctx, include_start=False)
-            self.last_x, self.last_y = x, y
+
         if dirty:
             self.queue_display_update(dirty)
 
@@ -2540,6 +2556,9 @@ class Paintira:
         self.start_x = self.last_x = x
         self.start_y = self.last_y = y
         self.smooth_x = self.smooth_y = None
+        # Keep every pointer sample; coalescing to the latest point caused
+        # long straight chords and visibly incorrect corners.
+        self._pending_stroke = []
         self._stroke_ctx = self.make_stroke_ctx(button)
 
         ctx = self._stroke_ctx
@@ -4108,6 +4127,10 @@ class Paintira:
         r.bind("<Control-I>", self.image_info_shortcut)
         r.bind("<Control-Shift-N>", lambda e: self.add_layer())
         r.bind("<Control-Shift-n>", lambda e: self.add_layer())
+        r.bind("<Control-j>", self.duplicate_layer_shortcut)
+        r.bind("<Control-J>", self.duplicate_layer_shortcut)
+        r.bind("<Control-Shift-g>", self.toggle_grid_shortcut)
+        r.bind("<Control-Shift-G>", self.toggle_grid_shortcut)
         r.bind("<Control-a>", self.select_all_shortcut)
         r.bind("<Control-A>", self.select_all_shortcut)
         r.bind("<Control-d>", self.deselect_shortcut)
@@ -4143,65 +4166,51 @@ class Paintira:
         for key, tool in TOOL_HOTKEYS.items():
             r.bind(f"<Key-{key}>", lambda e, t=tool: self.tool_hotkey(t))
 
-    def tool_hotkey(self, tool):
+    def _run_shortcut(self, action, *args, blocked=None):
         if self.typing_focus():
-            return "break"
-        self.select_tool(tool)
+            return blocked
+        action(*args)
         return "break"
+
+    def tool_hotkey(self, tool):
+        return self._run_shortcut(self.select_tool, tool, blocked="break")
 
     def undo_shortcut(self, event):
-        if self.typing_focus():
-            return
-        self.undo()
-        return "break"
+        return self._run_shortcut(self.undo)
 
     def redo_shortcut(self, event):
+        return self._run_shortcut(self.redo)
+
+    def duplicate_layer_shortcut(self, event):
+        return self._run_shortcut(self.duplicate_layer)
+
+    def toggle_grid_shortcut(self, event):
         if self.typing_focus():
             return
-        self.redo()
+        self.show_grid_var.set(not self.show_grid_var.get())
+        self.draw_grid_overlay()
         return "break"
 
     def save_shortcut(self, event):
-        if self.typing_focus():
-            return
-        self.quick_save()
-        return "break"
+        return self._run_shortcut(self.quick_save)
 
     def save_as_shortcut(self, event):
-        if self.typing_focus():
-            return
-        self.save_image()
-        return "break"
+        return self._run_shortcut(self.save_image)
 
     def open_shortcut(self, event):
-        if self.typing_focus():
-            return
-        self.open_image()
-        return "break"
+        return self._run_shortcut(self.open_image)
 
     def image_info_shortcut(self, event):
-        if self.typing_focus():
-            return
-        self.show_image_info()
-        return "break"
+        return self._run_shortcut(self.show_image_info)
 
     def select_all_shortcut(self, event):
-        if self.typing_focus():
-            return
-        self.select_all()
-        return "break"
+        return self._run_shortcut(self.select_all)
 
     def deselect_shortcut(self, event):
-        if self.typing_focus():
-            return
-        self.clear_selection()
-        return "break"
+        return self._run_shortcut(self.clear_selection)
 
     def copy_shortcut(self, event):
-        if self.typing_focus():
-            return
-        self.copy_selection()
-        return "break"
+        return self._run_shortcut(self.copy_selection)
 
     def copy_merged_shortcut(self, event):
         if self.typing_focus():
@@ -4216,16 +4225,10 @@ class Paintira:
         return "break"
 
     def cut_shortcut(self, event):
-        if self.typing_focus():
-            return
-        self.cut_selection()
-        return "break"
+        return self._run_shortcut(self.cut_selection)
 
     def paste_shortcut(self, event):
-        if self.typing_focus():
-            return
-        self.paste_selection()
-        return "break"
+        return self._run_shortcut(self.paste_selection)
 
     def paste_at_cursor_shortcut(self, event):
         if self.typing_focus():
@@ -4239,22 +4242,13 @@ class Paintira:
         return "break"
 
     def delete_selection_shortcut(self, event):
-        if self.typing_focus():
-            return
-        self.delete_selection()
-        return "break"
+        return self._run_shortcut(self.delete_selection)
 
     def fit_shortcut(self, event):
-        if self.typing_focus():
-            return
-        self.fit_workspace()
-        return "break"
+        return self._run_shortcut(self.fit_workspace)
 
     def zoom_shortcut(self, value):
-        if self.typing_focus():
-            return
-        self.set_zoom(value)
-        return "break"
+        return self._run_shortcut(self.set_zoom, value)
 
     def rebuild_shortcut(self, event):
         if self.typing_focus():
@@ -4270,8 +4264,6 @@ class Paintira:
         self.size_var.set(str(self.brush_size))
         self.update_status()
         return "break"
-# Author: Ździsław Dupensztyc
-
 if __name__ == "__main__":
     try:
         from tkinterdnd2 import TkinterDnD
@@ -4281,3 +4273,5 @@ if __name__ == "__main__":
 
     app = Paintira(root)
     root.mainloop()
+# Author: Ździsław Dupensztyc
+
