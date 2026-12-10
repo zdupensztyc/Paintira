@@ -1,6 +1,6 @@
 # Author: Ździsław Dupensztyc
 import tkinter as tk
-from tkinter import ttk, colorchooser, filedialog, messagebox, simpledialog
+from tkinter import ttk, colorchooser, filedialog, messagebox, simpledialog, font as tkfont
 from PIL import (
     Image, ImageDraw, ImageTk, ImageOps, ImageColor,
     ImageFilter, ImageEnhance, ImageChops, ImageFont
@@ -10,8 +10,10 @@ import os
 import math
 import inspect
 import random
+import re
 from functools import lru_cache
 from types import SimpleNamespace
+
 BG = "#1a1a20"; WORK = "#202028"; PANEL = "#252530"
 BAR = "#26262f"; HEADER = "#2c2c38"; ACCENT = "#7aa2f7"
 ACCENT_DARK = "#5c8ae6"; TEXT = "#e6e6ef"; TEXT_DIM = "#8f8fa3"
@@ -38,11 +40,13 @@ MAX_STAMPS_PER_EVENT = 2048
 OVERLAY_CHOP = getattr(ImageChops, "overlay", None)
 
 BLEND_MODES = ["Normal", "Multiply", "Screen", "Overlay",
-               "Lighten", "Darken", "Difference"]
+               "Lighten", "Darken", "Difference", "Add", "Subtract"]
 
 STAMP_TOOLS = ("Brush", "Pencil", "Eraser", "Clone Stamp",
-               "Smudge", "Dodge", "Burn", "Blur")
-SHAPE_TOOLS = ("Line", "Rectangle", "Ellipse")
+               "Smudge", "Dodge", "Burn", "Blur", "Spray")
+SHAPE_TOOLS = ("Line", "Rectangle", "Ellipse", "Rounded Rectangle",
+               "Star", "Arrow", "Heart")
+MULTICLICK_TOOLS = ("Polygon", "Curve")
 
 TOOL_HOTKEYS = {
     "v": "Move", "b": "Brush", "e": "Eraser", "p": "Pencil",
@@ -50,7 +54,82 @@ TOOL_HOTKEYS = {
     "g": "Gradient", "c": "Clone Stamp", "i": "Eyedropper",
     "z": "Zoom", "h": "Pan", "m": "Rectangle Select",
     "u": "Magic Wand", "y": "Lasso",
+    "s": "Spray", "a": "Arrow", "q": "Star", "w": "Polygon",
+    "f": "Rounded Rectangle", "k": "Heart",
 }
+
+PALETTES = {
+    "Material": ["#F44336", "#E91E63", "#9C27B0", "#673AB7", "#3F51B5",
+                 "#2196F3", "#03A9F4", "#00BCD4", "#009688", "#4CAF50",
+                 "#8BC34A", "#CDDC39", "#FFEB3B", "#FFC107", "#FF9800",
+                 "#FF5722"],
+    "Pastel": ["#FFB3BA", "#FFDFBA", "#FFFFBA", "#BAFFC9", "#BAE1FF",
+               "#D0BAFF", "#F5B3FF", "#FFCFCF", "#C9E4DE", "#F1D1E0"],
+    "Neon": ["#FF00FF", "#00FFFF", "#FFFF00", "#39FF14", "#FF4500",
+             "#00FF7F", "#FF1493", "#7FFF00", "#00BFFF", "#FFD700"],
+    "Nature": ["#2E7D32", "#43A047", "#81C784", "#A5D6A7", "#EF6C00",
+               "#FFB74D", "#FFE082", "#6D4C41", "#8D6E63", "#A1887F",
+               "#37474F", "#78909C"],
+    "Retro": ["#E63946", "#F1FAEE", "#A8DADC", "#457B9D", "#1D3557",
+              "#F4A261", "#E76F51", "#2A9D8F", "#264653", "#D62828",
+              "#003049", "#6A040F"],
+}
+
+FONT_DIRS = [r"C:\Windows\Fonts", "/usr/share/fonts/truetype",
+             "/System/Library/Fonts", "/Library/Fonts"]
+
+FONT_PRIORITY = ["Segoe UI", "Arial", "Calibri", "Times New Roman",
+                 "Courier New", "Verdana", "Tahoma", "Georgia", "Consolas",
+                 "Comic Sans MS", "Impact", "Cambria", "Trebuchet MS",
+                 "Garamond", "Palatino Linotype", "Lucida Console"]
+
+def list_available_fonts():
+    found = []
+    for d in FONT_DIRS:
+        if not os.path.isdir(d):
+            continue
+        try:
+            entries = os.listdir(d)
+        except OSError:
+            continue
+        for fn in entries:
+            low = fn.lower()
+            if not low.endswith((".ttf", ".ttc")):
+                continue
+            core = os.path.splitext(fn)[0]
+            fam = re.sub(r"(?i)(bold|bd|italic|it|light|semibold|regular|black|thin|medium|extrabold|oblique)", "", core)
+            fam = fam.strip(" _-")
+            if fam and fam not in found:
+                found.append(fam)
+    out = list(FONT_PRIORITY)
+    for f in found:
+        if f not in out:
+            out.append(f)
+    return out
+
+def font_file_for(family, bold=False, italic=False):
+    fam = family.lower().replace(" ", "")
+    targets = [fam]
+    if bold and italic:
+        targets.insert(0, fam + "bi")
+    elif bold:
+        targets.insert(0, fam + "b")
+    elif italic:
+        targets.insert(0, fam + "i")
+    targets += [fam + "bold", fam + "italic", fam + "bd", fam + "it"]
+    for d in FONT_DIRS:
+        if not os.path.isdir(d):
+            continue
+        try:
+            files = os.listdir(d)
+        except OSError:
+            continue
+        by = {os.path.splitext(f.lower())[0].replace(" ", ""): f for f in files
+              if f.lower().endswith((".ttf", ".ttc"))}
+        for t in targets:
+            if t in by:
+                return os.path.join(d, by[t])
+    return None
 
 def union_boxes(a, b):
     if a is None:
@@ -60,21 +139,81 @@ def union_boxes(a, b):
     return (min(a[0], b[0]), min(a[1], b[1]),
             max(a[2], b[2]), max(a[3], b[3]))
 
+def star_polygon(cx, cy, outer, inner, n=5):
+    pts = []
+    for i in range(2 * n):
+        r = outer if i % 2 == 0 else inner
+        ang = math.pi / 2 + i * math.pi / n
+        pts.append((cx + r * math.cos(ang), cy - r * math.sin(ang)))
+    return pts
+
+def heart_polygon(cx, cy, size):
+    pts = []
+    for i in range(64):
+        t = i / 63 * math.tau
+        x = 16 * math.sin(t) ** 3
+        y = (13 * math.cos(t) - 5 * math.cos(2 * t)
+             - 2 * math.cos(3 * t) - math.cos(4 * t))
+        pts.append((cx + x * size / 16.0, cy - y * size / 16.0))
+    return pts
+
+def arrow_head(x0, y0, x1, y1, size):
+    ang = math.atan2(y1 - y0, x1 - x0)
+    a = ang + math.pi * (5 / 6)
+    b = ang - math.pi * (5 / 6)
+    return [(x1, y1),
+            (x1 + size * math.cos(a), y1 + size * math.sin(a)),
+            (x1 + size * math.cos(b), y1 + size * math.sin(b))]
+
+def quadratic_bezier_points(p0, p1, p2, n=48):
+    pts = []
+    for i in range(n + 1):
+        t = i / n
+        x = (1 - t) ** 2 * p0[0] + 2 * (1 - t) * t * p1[0] + t * t * p2[0]
+        y = (1 - t) ** 2 * p0[1] + 2 * (1 - t) * t * p1[1] + t * t * p2[1]
+        pts.append((x, y))
+    return pts
+
+def make_gradient_l(kind, n=128):
+    im = Image.new("L", (n, n), 0)
+    px = im.load()
+    c = (n - 1) / 2
+    for y in range(n):
+        for x in range(n):
+            dx, dy = x - c, y - c
+            if kind == "Conical":
+                v = int((math.atan2(dy, dx) / math.tau) % 1.0 * 255)
+            elif kind == "Diamond":
+                v = int(min(1.0, (abs(dx) + abs(dy)) / (n / 2)) * 255)
+            else:
+                v = int(min(1.0, math.hypot(dx, dy) / (n / 2)) * 255)
+            px[x, y] = v
+    return im
+
 class ScrollableFrame(tk.Frame):
     def __init__(self, parent, bg=PANEL):
         super().__init__(parent, bg=bg)
         self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0)
         self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
         self.inner = tk.Frame(self.canvas, bg=bg)
+        self._win_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
         self.inner.bind("<Configure>",
                         lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
-        self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.canvas.bind("<Configure>", self._sync_inner_width)
         self.canvas.configure(yscrollcommand=self.scrollbar.set)
         self.canvas.pack(side="left", fill="both", expand=True)
         self.scrollbar.pack(side="right", fill="y")
         self.canvas.bind("<MouseWheel>", self._on_mousewheel)
         self.canvas.bind("<Button-4>", self._on_mousewheel)
         self.canvas.bind("<Button-5>", self._on_mousewheel)
+
+    def _sync_inner_width(self, event=None):
+        try:
+            w = self.canvas.winfo_width()
+            if w > 1:
+                self.canvas.itemconfigure(self._win_id, width=w)
+        except tk.TclError:
+            pass
 
     def bind_widget(self, widget):
         def _bind(w):
@@ -115,7 +254,7 @@ def make_color_wheel_image(size=WHEEL_SIZE):
 class Paintira:
     def __init__(self, root):
         self.root = root
-        self.root.title("Paintira 0.5v")
+        self.root.title("Paintira 0.7v")
         self.root.geometry("1600x1000")
         self.root.minsize(1200, 800)
         self.root.configure(bg=BG)
@@ -160,6 +299,10 @@ class Paintira:
         self._pending_stroke = None
         self._stroke_timer = None
         self._alpha_mask_cache = {}
+
+        self._mc_snapshot = None
+        self._mc_layer = None
+        self._mc_points = None
 
         self.move_start = None
         self.move_last = None
@@ -219,6 +362,23 @@ class Paintira:
         self._section_bodies = {}
         self.brush_preview = None
         self.info_text_var = tk.StringVar(value="")
+        self.hist_window = None
+
+        # --- text tool (MS Paint style) -----------------------------------
+        self.text_editing = False
+        self.text_widget = None
+        self.text_win_id = None
+        self.text_box = None
+        self.text_dragging = False
+        self._committing_text = False
+        self.text_family_var = tk.StringVar(value="Segoe UI")
+        self.text_bold_var = tk.BooleanVar(value=False)
+        self.text_italic_var = tk.BooleanVar(value=False)
+        self.text_underline_var = tk.BooleanVar(value=False)
+        self.text_strike_var = tk.BooleanVar(value=False)
+        self.text_transparent_var = tk.BooleanVar(value=True)
+        self.text_bg_var = tk.StringVar(value="#FFFFFF")
+        self.text_style_buttons = {}
 
         self.width_var = tk.StringVar(value=str(self.workspace_width))
         self.height_var = tk.StringVar(value=str(self.workspace_height))
@@ -233,7 +393,7 @@ class Paintira:
         self.tolerance_var = tk.IntVar(value=15)
         self.fill_var = tk.StringVar(value="Outline")
         self.blend_var = tk.StringVar(value="Normal")
-        self.font_size_var = tk.IntVar(value=12)
+        self.font_size_var = tk.IntVar(value=24)
         self.alpha_var = tk.IntVar(value=255)
         self.r_var = tk.StringVar(value="32")
         self.g_var = tk.StringVar(value="32")
@@ -257,6 +417,10 @@ class Paintira:
         self.smooth_var = tk.IntVar(value=0)
         self.smooth_label_var = tk.StringVar(value="0%")
         self.symmetry_var = tk.StringVar(value="None")
+        self.jitter_size_var = tk.IntVar(value=0)
+        self.jitter_size_label_var = tk.StringVar(value="0%")
+        self.jitter_opacity_var = tk.IntVar(value=0)
+        self.jitter_opacity_label_var = tk.StringVar(value="0%")
 
         self.feather_var = tk.IntVar(value=0)
         self.antialias_var = tk.BooleanVar(value=True)
@@ -267,6 +431,8 @@ class Paintira:
         self.layer_opacity_var = tk.IntVar(value=100)
         self.layer_opacity_label_var = tk.StringVar(value="100%")
         self.layer_mode_var = tk.StringVar(value="Normal")
+
+        self.show_rulers_var = tk.BooleanVar(value=False)
 
         self.blur_radius_var = tk.IntVar(value=2)
         self.posterize_bits_var = tk.IntVar(value=4)
@@ -287,6 +453,8 @@ class Paintira:
         self.smooth_var.trace_add("write", lambda *a: self.smooth_label_var.set(f"{self.smooth_var.get()}%"))
         self.layer_opacity_var.trace_add("write", lambda *a: self.layer_opacity_label_var.set(f"{self.layer_opacity_var.get()}%"))
         self.strength_var.trace_add("write", lambda *a: self.strength_label_var.set(f"{self.strength_var.get()}%"))
+        self.jitter_size_var.trace_add("write", lambda *a: self.jitter_size_label_var.set(f"{self.jitter_size_var.get()}%"))
+        self.jitter_opacity_var.trace_add("write", lambda *a: self.jitter_opacity_label_var.set(f"{self.jitter_opacity_var.get()}%"))
         self.size_var.trace_add("write", lambda *a: self.update_brush_from_var())
         self.size_var.trace_add("write", lambda *a: self.update_brush_preview())
         self.hardness_var.trace_add("write", lambda *a: self.update_brush_preview())
@@ -312,7 +480,8 @@ class Paintira:
     def layer_dict(self, name, image, visible=True, opacity=255, mode="Normal"):
         return {"name": name, "image": image, "visible": visible,
                 "opacity": max(0, min(255, int(opacity))),
-                "mode": mode if mode in BLEND_MODES else "Normal"}
+                "mode": mode if mode in BLEND_MODES else "Normal",
+                "locked": False, "alpha_lock": False}
 
     def make_layer(self, name, opaque=False):
         if opaque:
@@ -331,6 +500,9 @@ class Paintira:
     def cow_all(self):
         for layer in self.layers:
             layer["image"] = layer["image"].copy()
+
+    def active_layer_locked(self):
+        return bool(self.layers[self.active_layer].get("locked", False))
 
     def setup_style(self):
         style = ttk.Style()
@@ -501,8 +673,10 @@ class Paintira:
         m.add_command(label="Export GIF", command=lambda: self.save_image_to_path(
             filedialog.asksaveasfilename(defaultextension=".gif",
                                          filetypes=[("GIF", "*.gif")])))
+        m.add_command(label="Export All Layers as PNG...", command=self.export_all_layers)
         m.add_separator()
         m.add_command(label="Image Info (Ctrl+I)", command=self.show_image_info)
+        m.add_command(label="Histogram...", command=self.show_histogram)
         m.add_separator()
         m.add_command(label="Exit", command=self.root.quit)
 
@@ -522,26 +696,42 @@ class Paintira:
         m.add_command(label="Clear Selection (Delete)", command=self.delete_selection)
         m.add_command(label="Clear Layer", command=self.clear_active_layer)
         m.add_separator()
+        m.add_command(label="Stroke Selection...", command=self.stroke_selection)
+        m.add_separator()
         m.add_command(label="Move Layer Left 1px", command=lambda: self.nudge_move_direct(-1, 0))
         m.add_command(label="Move Layer Right 1px", command=lambda: self.nudge_move_direct(1, 0))
         m.add_command(label="Move Layer Up 1px", command=lambda: self.nudge_move_direct(0, -1))
         m.add_command(label="Move Layer Down 1px", command=lambda: self.nudge_move_direct(0, 1))
         m.add_separator()
+        m.add_command(label="Lock / Unlock Layer", command=self.toggle_layer_lock)
+        m.add_command(label="Alpha Lock / Unlock Layer", command=lambda: self.toggle_alpha_lock(self.active_layer))
+        m.add_separator()
         for label, kind in [("Expand Selection", "Expand"), ("Shrink Selection", "Shrink"),
-                            ("Invert Selection", "Invert"), ("Feather Selection", "Feather")]:
+                            ("Invert Selection", "Invert"), ("Feather Selection", "Feather"),
+                            ("Border Selection...", "Border"), ("Select Opaque Pixels", "Opaque")]:
             m.add_command(label=label, command=lambda k=kind: self.modify_selection(k))
+        m.add_separator()
+        m.add_command(label="Rotate Selection 90° CW", command=lambda: self.transform_selection_content("Rotate 90 CW"))
+        m.add_command(label="Rotate Selection 90° CCW", command=lambda: self.transform_selection_content("Rotate 90 CCW"))
+        m.add_command(label="Flip Selection Horizontal", command=lambda: self.transform_selection_content("Flip Horizontal"))
+        m.add_command(label="Flip Selection Vertical", command=lambda: self.transform_selection_content("Flip Vertical"))
 
         m = tk.Menu(menubar, tearoff=0, bg=PANEL, fg=TEXT)
         menubar.add_cascade(label="View", menu=m)
         m.add_command(label="Fit to Window (Ctrl+0)", command=self.fit_workspace)
         m.add_command(label="100% (Ctrl+1)", command=lambda: self.set_zoom(1.0))
         m.add_command(label="200% (Ctrl+2)", command=lambda: self.set_zoom(2.0))
+        m.add_command(label="400% (Ctrl+4)", command=lambda: self.set_zoom(4.0))
         m.add_command(label="Zoom In (Ctrl++)", command=lambda: self.set_zoom(self.zoom * 1.2))
         m.add_command(label="Zoom Out (Ctrl+-)", command=lambda: self.set_zoom(self.zoom / 1.2))
         m.add_separator()
         m.add_checkbutton(label="Show Grid", variable=self.show_grid_var,
                           command=self.draw_grid_overlay)
         m.add_command(label="Grid Size...", command=self.ask_grid_size)
+        m.add_separator()
+        m.add_checkbutton(label="Show Rulers", variable=self.show_rulers_var,
+                          command=self.toggle_rulers)
+        m.add_command(label="Fullscreen (F11)", command=self.toggle_fullscreen)
         m.add_separator()
         m.add_command(label="Rebuild Display (F5)", command=self.apply_performance_settings)
 
@@ -566,7 +756,9 @@ class Paintira:
         for label, cmd in [("New Layer (Ctrl+Shift+N)", self.add_layer),
                            ("Duplicate Layer", self.duplicate_layer),
                            ("Rename Layer", self.rename_layer),
-                           ("Delete Layer", self.delete_layer)]:
+                           ("Delete Layer", self.delete_layer),
+                           ("Lock / Unlock Layer", self.toggle_layer_lock),
+                           ("Alpha Lock / Unlock Layer", lambda: self.toggle_alpha_lock(self.active_layer))]:
             m.add_command(label=label, command=cmd)
         m.add_separator()
         m.add_command(label="Flip Horizontal", command=lambda: self.flip_active_layer("H"))
@@ -587,6 +779,9 @@ class Paintira:
         for label, effect in [
             ("Brightness / Contrast...", "Brightness/Contrast"),
             ("Color Saturation...", "Color Saturation"),
+            ("Vibrance", "Vibrance"),
+            ("Channel Mixer...", "Channel Mixer"),
+            ("Gradient Map", "Gradient Map"),
             ("Auto Contrast", "Auto Contrast"), ("Equalize", "Equalize"),
             ("Grayscale", "Grayscale"), ("Invert Colors", "Invert"),
             ("Sepia", "Sepia"), ("Posterize...", "Posterize"),
@@ -614,6 +809,9 @@ class Paintira:
             ("Noise Reduce", "Noise Reduce"), ("Reflect", "Reflect"),
             ("Półtony", "Halftone"), ("Bokeh...", "Bokeh"),
             ("Strengthen", "Strengthen"),
+            ("Pencil Sketch", "Pencil Sketch"), ("Old Photo", "Old Photo"),
+            ("Tilt Shift", "Tilt Shift"), ("Neon Glow", "Neon Glow"),
+            ("Dream Glow", "Dream Glow"),
         ]:
             m.add_command(label=label, command=lambda e=effect: self.apply_effect(e))
 
@@ -651,8 +849,15 @@ class Paintira:
         self.flat_button(bar, "+", lambda: self.set_zoom(self.zoom * 1.2),
                          width=3, tip="Zoom in").pack(side="left", padx=1)
         self.flat_button(bar, "Fit", self.fit_workspace, tip="Fit to window").pack(side="left", padx=4)
+        tk.Frame(bar, bg=BORDER, width=1).pack(side="left", fill="y", pady=7, padx=6)
+        self.flat_button(bar, "↺", lambda: self.transform_canvas("Rotate 90 CCW"),
+                         width=3, tip="Rotate CCW").pack(side="left", padx=1)
+        self.flat_button(bar, "↻", lambda: self.transform_canvas("Rotate 90 CW"),
+                         width=3, tip="Rotate CW").pack(side="left", padx=1)
+        self.flat_button(bar, "⇋", lambda: self.flip_active_layer("H"),
+                         width=3, tip="Flip horizontal").pack(side="left", padx=1)
 
-        tk.Label(bar, text="◆ Paintira 0.5v", bg=BAR, fg=ACCENT,
+        tk.Label(bar, text="◆ Paintira 0.7v", bg=BAR, fg=ACCENT,
                  font=("Segoe UI", 10, "bold")).pack(side="right", padx=14)
 
     def show_tool_menu(self, event=None):
@@ -684,9 +889,9 @@ class Paintira:
                  font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 15))
         tk.Frame(frame, bg=BORDER, width=1).pack(side="left", fill="y", pady=7, padx=6)
 
-        brush_like = tool in ("Brush", "Pencil", "Eraser", "Clone Stamp")
+        brush_like = tool in ("Brush", "Pencil", "Eraser", "Clone Stamp", "Spray")
         shape_like = tool in SHAPE_TOOLS
-        strength_tools = ("Smudge", "Dodge", "Burn", "Blur")
+        strength_tools = ("Smudge", "Dodge", "Burn", "Blur", "Spray")
 
         if brush_like or shape_like or tool in strength_tools:
             tk.Label(frame, text="Size:", bg=BAR, fg=TEXT).pack(side="left", padx=(6, 3))
@@ -731,8 +936,9 @@ class Paintira:
                          fg=TEXT_DIM).pack(side="left", padx=10)
         elif tool == "Gradient":
             tk.Label(frame, text="Type:", bg=BAR, fg=TEXT).pack(side="left", padx=(6, 3))
-            ttk.Combobox(frame, values=["Linear", "Radial"], state="readonly",
-                         textvariable=self.gradient_type_var, width=8).pack(side="left")
+            ttk.Combobox(frame, values=["Linear", "Radial", "Conical", "Diamond"],
+                         state="readonly", textvariable=self.gradient_type_var,
+                         width=8).pack(side="left")
             tk.Label(frame, text="Drag = direction", bg=BAR,
                      fg=TEXT_DIM).pack(side="left", padx=12)
         elif tool in ("Fill Bucket", "Magic Wand"):
@@ -742,11 +948,39 @@ class Paintira:
             tk.Label(frame, text="Kliknij obszar", bg=BAR,
                      fg=TEXT_DIM).pack(side="left", padx=12)
         elif tool == "Text":
-            tk.Label(frame, text="Font size:", bg=BAR, fg=TEXT).pack(side="left", padx=(6, 3))
-            ttk.Spinbox(frame, from_=6, to=96, textvariable=self.font_size_var,
-                        width=5).pack(side="left")
-            tk.Label(frame, text="Kliknij płótno, aby dodać tekst", bg=BAR,
-                     fg=TEXT_DIM).pack(side="left", padx=12)
+            fonts = list_available_fonts()
+            tk.Label(frame, text="Font:", bg=BAR, fg=TEXT).pack(side="left", padx=(6, 2))
+            font_cb = ttk.Combobox(frame, values=fonts, textvariable=self.text_family_var,
+                                    width=16)
+            font_cb.pack(side="left")
+            font_cb.bind("<<ComboboxSelected>>", lambda e: self.apply_text_style())
+            tk.Label(frame, text="Size:", bg=BAR, fg=TEXT).pack(side="left", padx=(8, 2))
+            txt_spin = ttk.Spinbox(frame, from_=6, to=200, textvariable=self.font_size_var,
+                                    width=4)
+            txt_spin.pack(side="left")
+            txt_spin.bind("<Return>", lambda e: self.apply_text_style())
+            self.text_style_buttons.clear()
+            for key in ("B", "I", "U", "S"):
+                b = tk.Button(frame, text=key, width=2,
+                              bg=PANEL, fg=TEXT, relief="flat", borderwidth=0,
+                              font=("Segoe UI", 9, "bold"), cursor="hand2",
+                              command=lambda k=key: self.toggle_text_style(k))
+                b.pack(side="left", padx=2)
+                self.text_style_buttons[key] = b
+            tk.Checkbutton(frame, text="Transparent", variable=self.text_transparent_var,
+                           command=self.apply_text_style,
+                           bg=BAR, fg=TEXT, activebackground=BAR, activeforeground=TEXT,
+                           selectcolor=HEADER, highlightthickness=0, bd=0,
+                           font=("Segoe UI", 9)).pack(side="left", padx=(6, 2))
+            def pick_text_bg():
+                picked = colorchooser.askcolor(color=self.text_bg_var.get(),
+                                               title="Text background")
+                if picked and picked[1]:
+                    self.text_bg_var.set(picked[1].upper())
+                    self.apply_text_style()
+            ttk.Button(frame, text="BG…", width=5, command=pick_text_bg).pack(side="left", padx=2)
+            tk.Label(frame, text="Przeciągnij = pole | klik poza = zatwierdź | Esc = anuluj",
+                     bg=BAR, fg=TEXT_DIM).pack(side="left", padx=10)
         elif tool == "Move":
             tk.Label(frame, text="Przeciągnij = ruch | Strzałki = nudge (Shift=10)",
                      bg=BAR, fg=TEXT_DIM).pack(side="left", padx=6)
@@ -759,6 +993,12 @@ class Paintira:
         elif tool == "Zoom":
             tk.Label(frame, text="Kliknij = zoom+ | Prawy = zoom−",
                      bg=BAR, fg=TEXT_DIM).pack(side="left", padx=6)
+        elif tool in MULTICLICK_TOOLS:
+            if tool == "Polygon":
+                hint = "Lewy = punkt | Prawy lub pierwszy punkt = zakończ | Esc = anuluj"
+            else:
+                hint = "3 kliknięcia: start → punkt kontrolny → koniec | Esc = anuluj"
+            tk.Label(frame, text=hint, bg=BAR, fg=TEXT_DIM).pack(side="left", padx=6)
         else:
             tk.Label(frame, text="Przeciągnij, aby zaznaczyć",
                      bg=BAR, fg=TEXT_DIM).pack(side="left", padx=6)
@@ -802,19 +1042,32 @@ class Paintira:
         canvas_frame = tk.Frame(center, bg=BORDER)
         canvas_frame.pack(fill="both", expand=True, padx=5, pady=5)
 
+        self.left_ruler = tk.Canvas(canvas_frame, width=26, bg=HEADER,
+                                    highlightthickness=0)
+        self.left_ruler.grid(row=1, column=0, sticky="ns")
+        self.top_ruler = tk.Canvas(canvas_frame, height=24, bg=HEADER,
+                                   highlightthickness=0)
+        self.top_ruler.grid(row=0, column=1, sticky="ew")
+        self._corner_ruler = tk.Frame(canvas_frame, bg=HEADER)
+        self._corner_ruler.grid(row=0, column=0, sticky="nsew")
+        self.left_ruler.grid_remove()
+        self.top_ruler.grid_remove()
+        self._corner_ruler.grid_remove()
+
         self.canvas = tk.Canvas(canvas_frame, bg="#1a1a20",
                                 highlightthickness=0, cursor="none")
-        self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.canvas.grid(row=1, column=1, sticky="nsew")
         self.v_scroll = ttk.Scrollbar(canvas_frame, orient="vertical",
                                       command=self.canvas.yview)
-        self.v_scroll.grid(row=0, column=1, sticky="ns")
+        self.v_scroll.grid(row=1, column=2, sticky="ns")
         self.h_scroll = ttk.Scrollbar(canvas_frame, orient="horizontal",
                                       command=self.canvas.xview)
-        self.h_scroll.grid(row=1, column=0, sticky="ew")
-        self.canvas.configure(xscrollcommand=self.h_scroll.set,
-                              yscrollcommand=self.v_scroll.set)
-        canvas_frame.rowconfigure(0, weight=1)
-        canvas_frame.columnconfigure(0, weight=1)
+        self.h_scroll.grid(row=2, column=1, sticky="ew")
+        self.canvas.configure(
+            xscrollcommand=lambda *a: (self.h_scroll.set(*a), self.on_canvas_scroll()),
+            yscrollcommand=lambda *a: (self.v_scroll.set(*a), self.on_canvas_scroll()))
+        canvas_frame.rowconfigure(1, weight=1)
+        canvas_frame.columnconfigure(1, weight=1)
 
         for seq in ("<Button-1>", "<Button-3>"):
             self.canvas.bind(seq, self.start_paint)
@@ -862,6 +1115,71 @@ class Paintira:
         self.right_scroll.bind_children()
         self._bind_tool_wheel(self.tool_inner)
 
+    def toggle_rulers(self):
+        if self.show_rulers_var.get():
+            self.left_ruler.grid()
+            self.top_ruler.grid()
+            self._corner_ruler.grid()
+        else:
+            self.left_ruler.grid_remove()
+            self.top_ruler.grid_remove()
+            self._corner_ruler.grid_remove()
+        self.draw_rulers()
+
+    def on_canvas_scroll(self):
+        if self.show_rulers_var.get():
+            self.draw_rulers()
+
+    def draw_rulers(self):
+        if not hasattr(self, "top_ruler") or not self.show_rulers_var.get():
+            return
+        z = self.zoom
+        self.top_ruler.delete("all")
+        step = 50
+        while step * z < 40:
+            step *= 2
+        origin = self.canvas.canvasx(0) / z
+        first = int(origin // step) * step
+        w = self.top_ruler.winfo_width()
+        x = float(first)
+        while True:
+            sx = x * z - self.canvas.canvasx(0)
+            if sx > w + 10:
+                break
+            if sx > -10:
+                self.top_ruler.create_line(sx, 14, sx, 20, fill="#8f8fa3")
+                self.top_ruler.create_text(sx + 3, 2, text=str(int(x)),
+                                           anchor="nw", fill="#c6c6d0",
+                                           font=("Consolas", 7))
+            for k in range(1, 5):
+                mx = (x + step * k / 5) * z - self.canvas.canvasx(0)
+                if mx > -10 and mx < w + 10:
+                    self.top_ruler.create_line(mx, 17, mx, 20, fill="#6d6d7d")
+            x += step
+        self.left_ruler.delete("all")
+        origin = self.canvas.canvasy(0) / z
+        first = int(origin // step) * step
+        h = self.left_ruler.winfo_height()
+        y = float(first)
+        while True:
+            sy = y * z - self.canvas.canvasy(0)
+            if sy > h + 10:
+                break
+            if sy > -10:
+                self.left_ruler.create_line(14, sy, 20, sy, fill="#8f8fa3")
+                self.left_ruler.create_text(2, sy + 2, text=str(int(y)),
+                                            anchor="nw", fill="#c6c6d0",
+                                            font=("Consolas", 7))
+            for k in range(1, 5):
+                my = (y + step * k / 5) * z - self.canvas.canvasy(0)
+                if my > -10 and my < h + 10:
+                    self.left_ruler.create_line(17, my, 20, my, fill="#6d6d7d")
+            y += step
+
+    def toggle_fullscreen(self):
+        fs = self.root.attributes("-fullscreen")
+        self.root.attributes("-fullscreen", not fs)
+
     def _on_tool_wheel(self, event):
         if hasattr(event, "delta") and event.delta:
             amount = int(-1 * (event.delta / 120))
@@ -884,8 +1202,11 @@ class Paintira:
             ("Draw", [("Pencil", "✏"), ("Brush", "\U0001F58C"),
                       ("Eraser", "▨"), ("Clone Stamp", "⧉"),
                       ("Smudge", "☝"), ("Dodge", "◐"), ("Burn", "◑"),
-                      ("Blur", "❋"), ("Gradient", "▦")]),
+                      ("Blur", "❋"), ("Spray", "✹"), ("Gradient", "▦")]),
             ("Shape/Text", [("Line", "╱"), ("Rectangle", "▢"), ("Ellipse", "◯"),
+                            ("Rounded Rectangle", "▭"), ("Star", "★"),
+                            ("Arrow", "➤"), ("Heart", "♥"),
+                            ("Polygon", "⬠"), ("Curve", "∿"),
                             ("Text", "T"), ("Fill Bucket", "\U0001FAA3")]),
             ("Modify", [("Move", "⤢"), ("Crop", "⌗"), ("Eyedropper", "◎"),
                         ("Pan", "✥"), ("Zoom", "\U0001F50D")]),
@@ -944,6 +1265,25 @@ class Paintira:
         ttk.Spinbox(grid_row, from_=4, to=200, textvariable=self.grid_size_var,
                     width=5, command=self.draw_grid_overlay).pack(side="left", padx=6)
 
+        body = self.make_section(parent, "TRANSFORM")
+        tgrid = tk.Frame(body, bg=PANEL)
+        tgrid.pack(fill="x", padx=10, pady=6)
+        t_actions = [
+            ("Flip H", lambda: self.flip_active_layer("H")),
+            ("Flip V", lambda: self.flip_active_layer("V")),
+            ("Rot CW", lambda: self.transform_canvas("Rotate 90 CW")),
+            ("Rot CCW", lambda: self.transform_canvas("Rotate 90 CCW")),
+            ("Scale...", self.scale_image),
+            ("Offset...", self.offset_image),
+            ("Rotate...", self.rotate_arbitrary),
+            ("Flatten", self.flatten_all),
+        ]
+        for i, (label, cmd) in enumerate(t_actions):
+            self.flat_button(tgrid, label, cmd, width=11).grid(
+                row=i // 2, column=i % 2, padx=2, pady=2, sticky="ew")
+        tgrid.columnconfigure(0, weight=1)
+        tgrid.columnconfigure(1, weight=1)
+
         self.build_brush_section(parent)
         self.build_selection_section(parent)
         self.build_workflow_section(parent)
@@ -966,7 +1306,9 @@ class Paintira:
         self.secondary_swatch.pack(side="left", padx=(6, 0))
         self.secondary_swatch.bind("<Button-1>", lambda e: self.choose_color("secondary"))
 
-        self.wheel_canvas = tk.Canvas(body, width=WHEEL_SIZE, height=WHEEL_SIZE,
+        wheel_wrap = tk.Frame(body, bg=PANEL)
+        wheel_wrap.pack(fill="x", padx=10)
+        self.wheel_canvas = tk.Canvas(wheel_wrap, width=WHEEL_SIZE, height=WHEEL_SIZE,
                                       bg=PANEL, highlightthickness=0,
                                       highlightbackground=BORDER)
         self.wheel_canvas.pack(pady=(4, 8))
@@ -976,7 +1318,9 @@ class Paintira:
 
         rgb_frame = tk.Frame(body, bg=PANEL)
         rgb_frame.pack(fill="x", padx=10, pady=6)
-        for row, (label, var) in enumerate([("R", self.r_var), ("G", self.g_var), ("B", self.b_var)]):
+        for row, (label, var) in enumerate([("R", self.r_var),
+                                            ("G", self.g_var),
+                                            ("B", self.b_var)]):
             tk.Label(rgb_frame, text=label, bg=PANEL, fg=TEXT, width=2).grid(
                 row=row, column=0, sticky="w")
             spin = ttk.Spinbox(rgb_frame, from_=0, to=255, textvariable=var, width=4,
@@ -984,15 +1328,15 @@ class Paintira:
             spin.grid(row=row, column=1, padx=2, pady=1, sticky="w")
             spin.bind("<Return>", lambda e: self.rgb_changed())
         tk.Label(rgb_frame, text="Hex", bg=PANEL, fg=TEXT).grid(
-            row=0, column=2, sticky="w", padx=(14, 2))
-        hex_entry = ttk.Entry(rgb_frame, textvariable=self.hex_var, width=9)
-        hex_entry.grid(row=0, column=3, columnspan=2, sticky="w")
+            row=0, column=2, sticky="w", padx=(10, 2))
+        hex_entry = ttk.Entry(rgb_frame, textvariable=self.hex_var, width=8)
+        hex_entry.grid(row=0, column=3, sticky="w")
         hex_entry.bind("<Return>", self.apply_hex_color)
         tk.Label(rgb_frame, text="A", bg=PANEL, fg=TEXT, width=2).grid(
-            row=1, column=2, sticky="w", padx=(14, 2))
+            row=1, column=2, sticky="w", padx=(10, 2))
         ttk.Scale(rgb_frame, from_=0, to=255, orient="horizontal",
-                  variable=self.alpha_var, length=72).grid(
-            row=1, column=3, columnspan=2, sticky="w")
+                  variable=self.alpha_var, length=58).grid(
+            row=1, column=3, sticky="w")
 
         self.build_recent_colors(body)
 
@@ -1041,11 +1385,16 @@ class Paintira:
         row = tk.Frame(body, bg=PANEL)
         row.pack(fill="x", padx=10, pady=3)
         tk.Label(row, text="Symmetry:", bg=PANEL, fg=TEXT, width=10, anchor="w").pack(side="left")
-        ttk.Combobox(row, values=["None", "Mirror X", "Mirror Y", "Both", "Radial 4"],
+        ttk.Combobox(row, values=["None", "Mirror X", "Mirror Y", "Both",
+                                  "Radial 4", "Radial 8"],
                      state="readonly", textvariable=self.symmetry_var,
                      width=12).pack(side="left", padx=3)
         srow = self.add_scale_row(body, "Smoothing", self.smooth_var, 0, 100, length=100)
         tk.Label(srow, text="%", bg=PANEL, fg=TEXT_DIM).pack(side="left")
+        jrow = self.add_scale_row(body, "Size jitter", self.jitter_size_var, 0, 100, length=100)
+        tk.Label(jrow, text="%", bg=PANEL, fg=TEXT_DIM).pack(side="left")
+        jrow2 = self.add_scale_row(body, "Opacity jitter", self.jitter_opacity_var, 0, 100, length=100)
+        tk.Label(jrow2, text="%", bg=PANEL, fg=TEXT_DIM).pack(side="left")
 
         self.brush_preview = tk.Canvas(body, width=64, height=64, bg=PANEL,
                                        highlightthickness=0)
@@ -1105,6 +1454,18 @@ class Paintira:
             ("All", self.select_all), ("None", self.clear_selection),
         ]:
             self.flat_button(buttons, text, cmd, width=5).pack(side="left", padx=1)
+        buttons2 = tk.Frame(body, bg=PANEL)
+        buttons2.pack(fill="x", padx=10, pady=(0, 6))
+        for text, cmd in [
+            ("Border…", lambda: self.modify_selection("Border")),
+            ("Opaque", lambda: self.modify_selection("Opaque")),
+            ("Stroke", self.stroke_selection),
+            ("90°CW", lambda: self.transform_selection_content("Rotate 90 CW")),
+            ("90°CCW", lambda: self.transform_selection_content("Rotate 90 CCW")),
+            ("FlipH", lambda: self.transform_selection_content("Flip Horizontal")),
+            ("FlipV", lambda: self.transform_selection_content("Flip Vertical")),
+        ]:
+            self.flat_button(buttons2, text, cmd, width=5).pack(side="left", padx=1)
 
     def build_workflow_section(self, parent):
         body = self.make_section(parent, "WORKFLOW")
@@ -1153,6 +1514,17 @@ class Paintira:
                  wraplength=230).pack(fill="x", padx=10, pady=5)
         self.flat_button(body, "Rebuild Display", self.apply_performance_settings).pack(
             fill="x", padx=10, pady=3)
+        self.flat_button(body, "Clear Undo History", self.clear_history).pack(
+            fill="x", padx=10, pady=3)
+
+    def clear_history(self):
+        if not messagebox.askyesno("Clear Undo History", "Usunąć całą historię cofania?"):
+            return
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        self.history_labels = ["New Image"]
+        self.redo_labels.clear()
+        self.refresh_history()
 
     def build_quick_effects(self, parent):
         body = self.make_section(parent, "QUICK EFFECTS")
@@ -1177,7 +1549,11 @@ class Paintira:
         quick = [("AutoContrast", "Auto Contrast"), ("Equalize", "Equalize"),
                  ("Detail", "Detail"), ("Smooth", "Smooth"),
                  ("Edges+", "Edge Enhance"), ("Contour", "Contour"),
-                 ("BoxBlur", "Box Blur"), ("Pixelize", "Pixelize")]
+                 ("BoxBlur", "Box Blur"), ("Pixelize", "Pixelize"),
+                 ("PencilSketch", "Pencil Sketch"), ("OldPhoto", "Old Photo"),
+                 ("TiltShift", "Tilt Shift"), ("NeonGlow", "Neon Glow"),
+                 ("DreamGlow", "Dream Glow"), ("Vibrance", "Vibrance"),
+                 ("GradMap", "Gradient Map"), ("ChanMix…", "Channel Mixer")]
         for i, (label, effect) in enumerate(quick):
             self.flat_button(grid, label, lambda e=effect: self.apply_effect(e),
                              width=11).grid(row=i // 2, column=i % 2, padx=2, pady=2, sticky="ew")
@@ -1202,6 +1578,8 @@ class Paintira:
             ("▲", self.move_layer_up, "Move up"),
             ("▼", self.move_layer_down, "Move down"),
             ("👁", self.toggle_layer_visibility, "Toggle visibility"),
+            ("🔒", self.toggle_layer_lock, "Lock / unlock layer"),
+            ("A", lambda: self.toggle_alpha_lock(self.active_layer), "Alpha lock (preserve transparency)"),
             ("✎", self.rename_layer, "Rename"),
         ]:
             self.flat_button(lb, text, command, width=3, tip=tip).pack(side="left", padx=1)
@@ -1238,10 +1616,13 @@ class Paintira:
                                        borderwidth=0, highlightthickness=0,
                                        font=("Segoe UI", 9))
         self.history_list.pack(fill="both", expand=True, padx=6, pady=6)
+        self.history_list.bind("<ButtonRelease-1>", self.history_seek)
         hb = tk.Frame(history_tab, bg=PANEL)
         hb.pack(fill="x", padx=6, pady=(0, 8))
         self.flat_button(hb, "↶ Undo", self.undo).pack(side="left", padx=2)
         self.flat_button(hb, "Redo ↷", self.redo).pack(side="left", padx=2)
+        tk.Label(hb, text="kliknij wpis = cofnij do niego",
+                 bg=PANEL, fg=TEXT_DIM, font=("Segoe UI", 8)).pack(side="left", padx=6)
 
         info_tab = tk.Frame(notebook, bg=PANEL)
         notebook.add(info_tab, text="  Info  ")
@@ -1250,8 +1631,29 @@ class Paintira:
                                    font=("Consolas", 9), wraplength=260)
         self.info_label.pack(fill="both", expand=True, padx=10, pady=10)
 
+        pal_tab = tk.Frame(notebook, bg=PANEL)
+        notebook.add(pal_tab, text="  Palettes  ")
+        self.build_palettes_tab(pal_tab)
+
         if hasattr(self, "right_scroll"):
             self.right_scroll.bind_widget(notebook)
+
+    def build_palettes_tab(self, parent):
+        intro = tk.Label(parent, text="Kliknij próbkę, aby ustawić kolor główny",
+                         bg=PANEL, fg=TEXT_DIM, font=("Segoe UI", 8))
+        intro.pack(fill="x", padx=8, pady=(6, 2))
+        for name, colors in PALETTES.items():
+            hdr = tk.Label(parent, text=name.upper(), bg=HEADER, fg="#ffffff",
+                           font=("Segoe UI", 8, "bold"), anchor="w")
+            hdr.pack(fill="x", padx=4, pady=(6, 1))
+            row = tk.Frame(parent, bg=PANEL)
+            row.pack(fill="x", padx=8)
+            for col in colors:
+                sw = tk.Label(row, bg=col, width=2, height=1, relief="flat",
+                              highlightbackground=BORDER, highlightthickness=1,
+                              cursor="hand2")
+                sw.pack(side="left", padx=1, pady=1)
+                sw.bind("<Button-1>", lambda e, c=col: self.set_color(c, "primary"))
 
     def draw_color_wheel(self):
         self.wheel_photo = ImageTk.PhotoImage(make_color_wheel_image(WHEEL_SIZE))
@@ -1285,6 +1687,8 @@ class Paintira:
         self.g_var.set(str(g))
         self.b_var.set(str(b))
         self.push_recent(color)
+        if self.text_editing:
+            self.apply_text_style()
 
     def choose_color(self, which="primary"):
         initial = self.secondary_color if which == "secondary" else self.current_color
@@ -1336,6 +1740,8 @@ class Paintira:
         self.opacity_var.set(100)
         self.alpha_var.set(255)
         self.strength_var.set(50)
+        self.jitter_size_var.set(0)
+        self.jitter_opacity_var.set(0)
         self.size_var.set("8")
         self.update_brush_preview()
 
@@ -1481,6 +1887,8 @@ class Paintira:
     def rebuild_display(self):
         if not hasattr(self, "canvas"):
             return
+        if getattr(self, "text_editing", False):
+            self.commit_text()
         self.cancel_pending_display()
         self.clamp_current_zoom()
         scaled_size = (max(1, int(self.workspace_width * self.zoom)),
@@ -1504,6 +1912,7 @@ class Paintira:
         self.draw_grid_overlay()
         self.redraw_selection_overlay()
         self.raise_overlays()
+        self.draw_rulers()
 
     display_image = rebuild_display
 
@@ -1702,6 +2111,8 @@ class Paintira:
             self.canvas.tag_raise("grid_overlay")
             self.canvas.tag_raise("selection_overlay")
             self.canvas.tag_raise("brush_cursor")
+            self.canvas.tag_raise("multiclick_preview")
+            self.canvas.tag_raise("text_frame")
         except tk.TclError:
             pass
 
@@ -1794,6 +2205,8 @@ class Paintira:
     def set_zoom(self, value, from_slider=False, force=False):
         if self._zoom_busy:
             return
+        if self.text_editing:
+            self.commit_text()
         try:
             requested = float(value)
         except (TypeError, ValueError):
@@ -1955,6 +2368,10 @@ class Paintira:
             return ImageChops.darker(base, top)
         if mode == "Difference":
             return ImageChops.difference(base, top)
+        if mode == "Add":
+            return ImageChops.add(base, top)
+        if mode == "Subtract":
+            return ImageChops.subtract(base, top)
         return top
 
     def make_stroke_ctx(self, button):
@@ -1975,18 +2392,46 @@ class Paintira:
             "clone": self.current_tool == "Clone Stamp",
             "tool": self.current_tool, "strength": strength,
             "button": button,
+            "jitter_size": int(self.jitter_size_var.get()),
+            "jitter_opacity": int(self.jitter_opacity_var.get()),
+            "alpha_lock": self.layers[self.active_layer].get("alpha_lock", False),
         }
+
+    def _jittered(self, ctx):
+        js = ctx.get("jitter_size", 0)
+        jo = ctx.get("jitter_opacity", 0)
+        if not js and not jo:
+            return ctx
+        c = dict(ctx)
+        if js:
+            f = 1 + (random.random() - 0.5) * 2 * js / 100
+            c["size"] = max(1, int(ctx["size"] * f))
+        if jo:
+            f = 1 - random.random() * jo / 100
+            na = max(0, int(ctx["alpha"] * f))
+            c["alpha"] = na
+            r, g, b, _ = ctx["color"]
+            c["color"] = (r, g, b, na)
+        return c
 
     def symmetry_points(self, cx, cy, mode):
         cx, cy = int(cx), int(cy)
         mx, my = self.workspace_width - 1 - cx, self.workspace_height - 1 - cy
         points = [(cx, cy)]
-        if mode in ("Mirror X", "Both", "Radial 4"):
+        if mode in ("Mirror X", "Both", "Radial 4", "Radial 8"):
             points.append((mx, cy))
-        if mode in ("Mirror Y", "Both", "Radial 4"):
+        if mode in ("Mirror Y", "Both", "Radial 4", "Radial 8"):
             points.append((cx, my))
         if mode == "Radial 4":
             points.append((mx, my))
+        if mode == "Radial 8":
+            points.append((mx, my))
+            mid1 = ((cx + mx) // 2, (cy + my) // 2)
+            points.append(mid1)
+            points.append((mid1[0], cy + (my - cy) // 2))
+            points.append((cx + (mx - cx) // 2, mid1[1]))
+            points.append((mid1[0], my - (my - cy) // 2))
+            points.append((mx - (mx - cx) // 2, mid1[1]))
         return points
 
     def stamp_bounds(self, cx, cy, size):
@@ -2013,12 +2458,15 @@ class Paintira:
     def apply_brush_stamp(self, cx, cy, ctx):
         if ctx["alpha"] == 0:
             return None
+        if ctx["eraser"] and ctx.get("alpha_lock"):
+            return None
         r, g, b, alpha = ctx["color"]
         layer = self.active_image()
         dirty = None
 
         if ctx["hardness"] >= 100 and ctx["mode"] == "Normal" \
-                and ctx["alpha"] == 255 and not ctx["eraser"]:
+                and ctx["alpha"] == 255 and not ctx["eraser"] \
+                and not ctx.get("alpha_lock"):
             draw = ImageDraw.Draw(layer)
             fill = (r, g, b, alpha)
             size = ctx["size"]
@@ -2049,6 +2497,8 @@ class Paintira:
                 inverse = ImageChops.subtract(Image.new("L", (w, h), 255), scaled_alpha)
                 crop.putalpha(ImageChops.multiply(crop.getchannel("A"), inverse))
             else:
+                if ctx.get("alpha_lock"):
+                    scaled_alpha = ImageChops.multiply(scaled_alpha, crop.getchannel("A"))
                 if ctx["mode"] == "Normal":
                     stamp = Image.new("RGBA", (w, h), (r, g, b, 0))
                     stamp.putalpha(scaled_alpha)
@@ -2061,6 +2511,30 @@ class Paintira:
             layer.paste(crop, (cl, ct))
             dirty = union_boxes(dirty, (cl, ct, cr, cb))
         return dirty
+
+    def apply_spray_stamp(self, cx, cy, ctx):
+        if ctx["alpha"] == 0:
+            return None
+        layer = self.active_image()
+        draw = ImageDraw.Draw(layer)
+        size = ctx["size"]
+        radius = size / 2.0
+        strength = max(1, min(100, int(ctx["strength"])))
+        count = int(8 + (strength / 100.0) * 34 * max(0.5, size / 8.0))
+        color = ctx["color"]
+        for _ in range(count):
+            ang = random.uniform(0, math.tau)
+            dist = random.uniform(0, radius)
+            ox = int(cx + dist * math.cos(ang))
+            oy = int(cy + dist * math.sin(ang))
+            if 0 <= ox < self.workspace_width and 0 <= oy < self.workspace_height:
+                if not ctx.get("alpha_lock") or layer.getpixel((ox, oy))[3] > 0:
+                    draw.point((ox, oy), fill=color)
+        lo_x = max(0, int(cx - radius))
+        lo_y = max(0, int(cy - radius))
+        hi_x = min(self.workspace_width, int(cx + radius) + 1)
+        hi_y = min(self.workspace_height, int(cy + radius) + 1)
+        return (lo_x, lo_y, hi_x, hi_y)
 
     def fast_stroke_segment(self, x0, y0, x1, y1):
         ctx = self._stroke_ctx
@@ -2108,6 +2582,8 @@ class Paintira:
                 sample.paste(valid, (v_l - src_l, v_t - src_t))
             sample.putalpha(ImageChops.multiply(sample.getchannel("A"), scaled_alpha))
             crop = layer.crop((cl, ct, cr, cb))
+            if ctx.get("alpha_lock"):
+                sample.putalpha(ImageChops.multiply(sample.getchannel("A"), crop.getchannel("A")))
             crop.alpha_composite(sample)
             layer.paste(crop, (cl, ct))
             dirty = union_boxes(dirty, (cl, ct, cr, cb))
@@ -2149,13 +2625,15 @@ class Paintira:
         dirty = None
         full_mask = self.get_brush_mask(ctx["size"], ctx["hardness"], ctx["shape"])
         amount = max(0, min(255, int(ctx["alpha"] * ctx["strength"] / 100)))
-        lut = ([255 - ((255 - p) * (255 - p) // 255) for p in range(256)]
-               if dodge else [p * p // 255 for p in range(256)])
+        if dodge:
+            lut = [min(255, p + (255 - p) * amount // 255) for p in range(256)]
+        else:
+            lut = [max(0, p - p * amount // 255) for p in range(256)]
         for cl, ct, cr, cb, sub_l, sub_t in self._stamp_geometry(cx, cy, ctx):
             mask = full_mask.crop((sub_l, sub_t, sub_l + cr - cl, sub_t + cb - ct))
-            if amount < 255:
-                mask = mask.point(lambda p, a=amount: p * a // 255)
             crop = layer.crop((cl, ct, cr, cb))
+            if ctx.get("alpha_lock"):
+                mask = ImageChops.multiply(mask, crop.getchannel("A"))
             r, g, b, alpha = crop.split()
             adjusted = Image.merge("RGBA", (r.point(lut), g.point(lut), b.point(lut), alpha))
             out = Image.composite(adjusted, crop, mask)
@@ -2180,6 +2658,8 @@ class Paintira:
             blurred = extended.filter(ImageFilter.GaussianBlur(radius))
             blurred_core = blurred.crop((cl - ex0, ct - ey0, cr - ex0, cb - ey0))
             original = layer.crop((cl, ct, cr, cb))
+            if ctx.get("alpha_lock"):
+                mask = ImageChops.multiply(mask, original.getchannel("A"))
             layer.paste(Image.composite(blurred_core, original, mask), (cl, ct))
             dirty = union_boxes(dirty, (cl, ct, cr, cb))
         return dirty
@@ -2196,6 +2676,8 @@ class Paintira:
             return self.apply_dodge_burn_stamp(cx, cy, ctx, False)
         if tool == "Blur":
             return self.apply_blur_stamp(cx, cy, ctx)
+        if tool == "Spray":
+            return self.apply_spray_stamp(cx, cy, ctx)
         return self.apply_brush_stamp(cx, cy, ctx)
 
     def stroke_segment(self, x0, y0, x1, y1, ctx, include_start=False):
@@ -2208,7 +2690,7 @@ class Paintira:
         for i in range(0 if include_start else 1, steps + 1):
             t = i / steps
             x, y = int(round(x0 + dx * t)), int(round(y0 + dy * t))
-            dirty = union_boxes(dirty, self.stamp_at(x, y, ctx))
+            dirty = union_boxes(dirty, self.stamp_at(x, y, self._jittered(ctx)))
         return dirty
 
     def _schedule_stroke(self, x, y):
@@ -2229,8 +2711,6 @@ class Paintira:
         self._stroke_timer = None
         if not self._pending_stroke or self._stroke_ctx is None:
             return
-        # Drain the complete batch in order. Never replace intermediate
-        # mouse/touch coordinates with only the newest event.
         samples = self._pending_stroke
         self._pending_stroke = []
         ctx = self._stroke_ctx
@@ -2410,6 +2890,9 @@ class Paintira:
     def nudge_move(self, event, dx, dy):
         if self.typing_focus():
             return "break"
+        if self.active_layer_locked():
+            self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+            return "break"
         step = 10 if (getattr(event, "state", 0) & SHIFT_MASK) else 1
         dx *= step
         dy *= step
@@ -2438,7 +2921,194 @@ class Paintira:
     def nudge_move_direct(self, dx, dy):
         self.nudge_move(SimpleNamespace(state=0), dx, dy)
 
+    # ------------------------------------------------------------------
+    # MS Paint style TEXT TOOL
+    # ------------------------------------------------------------------
+    def _text_tk_font(self):
+        return tkfont.Font(family=self.text_family_var.get(),
+                           size=max(4, int(self.font_size_var.get())),
+                           weight="bold" if self.text_bold_var.get() else "normal",
+                           slant="italic" if self.text_italic_var.get() else "roman",
+                           underline=self.text_underline_var.get(),
+                           overstrike=self.text_strike_var.get())
+
+    def apply_text_style(self):
+        if self.text_widget is not None:
+            try:
+                self.text_widget.configure(
+                    font=self._text_tk_font(),
+                    fg=self.current_color,
+                    insertbackground=self.current_color,
+                    bg="#ffffff" if not self.text_transparent_var.get() else "#f0f0f0")
+            except tk.TclError:
+                pass
+        for key, btn in self.text_style_buttons.items():
+            on = {"B": self.text_bold_var.get(), "I": self.text_italic_var.get(),
+                  "U": self.text_underline_var.get(), "S": self.text_strike_var.get()}.get(key, False)
+            btn.configure(bg=ACCENT if on else PANEL, fg="#ffffff" if on else TEXT)
+
+    def toggle_text_style(self, key):
+        var = {"B": self.text_bold_var, "I": self.text_italic_var,
+               "U": self.text_underline_var, "S": self.text_strike_var}[key]
+        var.set(not var.get())
+        self.apply_text_style()
+
+    def _begin_text_edit(self, box):
+        x0, y0, x1, y1 = box
+        z = self.zoom
+        win_w = max(24, int((x1 - x0) * z))
+        win_h = max(18, int((y1 - y0) * z))
+        bgc = "#ffffff" if not self.text_transparent_var.get() else "#f0f0f0"
+        try:
+            tw = tk.Text(self.canvas, wrap="word", bd=0, relief="flat",
+                         font=self._text_tk_font(), fg=self.current_color,
+                         insertbackground=self.current_color, bg=bgc,
+                         padx=4, pady=4, highlightthickness=0)
+        except tk.TclError:
+            return
+        self.text_widget = tw
+        self.text_box = box
+        self.text_editing = True
+        try:
+            self.text_win_id = self.canvas.create_window(
+                int(x0 * z), int(y0 * z), anchor="nw",
+                width=win_w, height=win_h, window=tw)
+            self.canvas.create_rectangle(int(x0 * z) - 1, int(y0 * z) - 1,
+                                         int(x1 * z) + 1, int(y1 * z) + 1,
+                                         outline="#00a8ff", width=1, dash=(4, 2),
+                                         tags=("text_frame",))
+            tw.focus_set()
+        except tk.TclError:
+            self.cancel_text_edit()
+
+    def cancel_text_edit(self):
+        if not self.text_editing:
+            return
+        tw = self.text_widget
+        winid = self.text_win_id
+        self.text_editing = False
+        self.text_widget = None
+        self.text_box = None
+        self.text_win_id = None
+        try:
+            self.canvas.delete("text_frame")
+        except tk.TclError:
+            pass
+        if winid is not None:
+            try:
+                self.canvas.delete(winid)
+            except tk.TclError:
+                pass
+        try:
+            if tw is not None:
+                tw.destroy()
+        except Exception:
+            pass
+        self.update_status()
+
+    def commit_text(self):
+        if not self.text_editing or self._committing_text:
+            return
+        self._committing_text = True
+        try:
+            tw = self.text_widget
+            box = self.text_box
+            winid = self.text_win_id
+            content = tw.get("1.0", "end-1c") if tw is not None else ""
+            self.text_editing = False
+            self.text_widget = None
+            self.text_box = None
+            self.text_win_id = None
+            try:
+                self.canvas.delete("text_frame")
+            except tk.TclError:
+                pass
+            if winid is not None:
+                try:
+                    self.canvas.delete(winid)
+                except tk.TclError:
+                    pass
+            try:
+                if tw is not None:
+                    tw.destroy()
+            except Exception:
+                pass
+            if not content.strip() or box is None:
+                return
+            self.render_text_to_layer(content, box)
+        finally:
+            self._committing_text = False
+
+    def render_text_to_layer(self, content, box):
+        if self.active_layer_locked():
+            return
+        x0, y0, x1, y1 = box
+        width = max(1, x1 - x0)
+        fam = self.text_family_var.get()
+        size = max(4, int(self.font_size_var.get()))
+        bold = self.text_bold_var.get()
+        italic = self.text_italic_var.get()
+        fpath = font_file_for(fam, bold, italic)
+        if fpath is None:
+            fpath = font_file_for("Arial") or "arial.ttf"
+        try:
+            font = ImageFont.truetype(fpath, size)
+        except Exception:
+            font = ImageFont.load_default()
+        lines = []
+        for para in content.split("\n"):
+            if para == "":
+                lines.append("")
+                continue
+            words = para.split(" ")
+            cur = ""
+            for wrd in words:
+                trial = (cur + " " + wrd).strip() if cur else wrd
+                if font.getlength(trial) <= width or not cur:
+                    cur = trial
+                else:
+                    lines.append(cur)
+                    cur = wrd
+            lines.append(cur)
+        if not lines:
+            lines = [""]
+        ascent, descent = font.getmetrics()
+        lh = ascent + descent + 2
+        self.save_history("Add Text")
+        layer = self.active_image()
+        draw = ImageDraw.Draw(layer)
+        if not self.text_transparent_var.get():
+            try:
+                bgc = ImageColor.getcolor(self.text_bg_var.get(), "RGB")
+            except Exception:
+                bgc = (255, 255, 255)
+            draw.rectangle((x0, y0, x1, y1), fill=bgc + (255,))
+        r, g, b, _ = ImageColor.getcolor(self.current_color, "RGBA")
+        fg = (r, g, b, 255)
+        th = max(1, size // 14)
+        y = y0 + 2
+        for line in lines:
+            lw = font.getlength(line)
+            draw.text((x0 + 2, y), line, font=font, fill=fg)
+            if self.text_underline_var.get():
+                draw.rectangle((x0 + 2, y + ascent + 2, x0 + 2 + lw, y + ascent + 2 + th),
+                               fill=fg)
+            if self.text_strike_var.get():
+                sy = y + ascent - int(size * 0.32)
+                draw.rectangle((x0 + 2, sy, x0 + 2 + lw, sy + th), fill=fg)
+            y += lh
+        dirty = (max(0, x0 - 2), max(0, y0 - 2),
+                 min(self.workspace_width, x1 + 2), min(self.workspace_height, y1 + 2))
+        self.update_display_region(dirty)
+        self.update_layer_thumbnail()
+        self.update_layer_highlight()
+        self.update_status()
+
     def select_tool(self, tool):
+        if self.text_editing and tool != "Text":
+            self.commit_text()
+        if self._mc_snapshot is not None:
+            self._mc_cancel()
         if tool == "Eyedropper" and self.current_tool != "Eyedropper":
             self.tool_before_picker = self.current_tool
         self.current_tool = tool
@@ -2460,6 +3130,9 @@ class Paintira:
         x, y = self.canvas_to_image(event)
         self.last_mouse_image = (x, y)
 
+        if self.text_editing and self.current_tool != "Text":
+            self.commit_text()
+
         if self.current_tool == "Pan":
             self.canvas.scan_mark(event.x, event.y)
             self.start_x = 0
@@ -2468,8 +3141,14 @@ class Paintira:
             self.set_zoom(self.zoom * (1.25 if button == 1 else 1 / 1.25))
             return "break"
         if self.current_tool == "Move":
+            if self.active_layer_locked():
+                self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+                return "break"
             return self.start_move(x, y, button)
         if self.current_tool == "Gradient":
+            if self.active_layer_locked():
+                self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+                return "break"
             self.select_start = (x, y)
             self.start_x = x
             self.start_y = y
@@ -2499,6 +3178,25 @@ class Paintira:
             self.select_tool(self.tool_before_picker)
             return "break"
 
+        if self.current_tool == "Text":
+            if self.text_editing:
+                self.commit_text()
+            if self.active_layer_locked():
+                self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+                return "break"
+            self.text_dragging = True
+            self.select_start = (x, y)
+            self.start_x = x
+            self.start_y = y
+            self.canvas.delete("text_preview")
+            return "break"
+
+        if self.current_tool in MULTICLICK_TOOLS:
+            if self.active_layer_locked():
+                self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+                return "break"
+            return self.handle_multiclick_start(x, y, button)
+
         if self.current_tool == "Clone Stamp":
             if event.state & ALT_MASK:
                 self.clone_source = (x, y)
@@ -2510,32 +3208,22 @@ class Paintira:
             self.clone_offset = (x - self.clone_source[0], y - self.clone_source[1])
             self.clone_sample = self.composite_image().copy()
 
-        if self.current_tool == "Text":
-            text = simpledialog.askstring("Add Text", "Enter text:")
-            if text:
-                self.save_history("Add Text")
-                layer = self.active_image()
-                draw = ImageDraw.Draw(layer)
-                font = self.get_text_font()
-                draw.text((x, y), text, fill=self.get_draw_color(button=button), font=font)
-                try:
-                    bbox = draw.textbbox((x, y), text, font=font)
-                except Exception:
-                    bbox = (x, y, x + 12 * max(1, len(text)), y + 16)
-                box = (max(0, int(bbox[0]) - 4), max(0, int(bbox[1]) - 4),
-                       min(self.workspace_width, int(bbox[2]) + 4),
-                       min(self.workspace_height, int(bbox[3]) + 4))
-                self.update_display_region(box)
-                self.update_layer_thumbnail()
-                self.update_layer_highlight()
-            return "break" if button == 3 else None
-
         if self.current_tool == "Fill Bucket":
+            if self.active_layer_locked():
+                self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+                return "break"
             self.save_history("Fill Bucket")
             try:
-                ImageDraw.floodfill(self.active_image(), (x, y),
-                                    self.get_draw_color(button=button),
-                                    thresh=self.tolerance_var.get())
+                if self.layers[self.active_layer].get("alpha_lock", False):
+                    layer_img = self.active_image()
+                    region = layer_img.getchannel("A").point(lambda p: 255 if p > 0 else 0)
+                    color = self.get_draw_color(button=button)
+                    fill_img = Image.new("RGBA", layer_img.size, color)
+                    layer_img.paste(fill_img, (0, 0), region)
+                else:
+                    ImageDraw.floodfill(self.active_image(), (x, y),
+                                        self.get_draw_color(button=button),
+                                        thresh=self.tolerance_var.get())
             except Exception:
                 self.undo()
                 return "break"
@@ -2548,6 +3236,10 @@ class Paintira:
         if self.current_tool not in stroke_tools:
             return "break" if button == 3 else None
 
+        if self.active_layer_locked():
+            self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+            return "break"
+
         old = self.active_image()
         self.snapshot = old
         self.snapshot_layer = self.active_layer
@@ -2556,21 +3248,142 @@ class Paintira:
         self.start_x = self.last_x = x
         self.start_y = self.last_y = y
         self.smooth_x = self.smooth_y = None
-        # Keep every pointer sample; coalescing to the latest point caused
-        # long straight chords and visibly incorrect corners.
         self._pending_stroke = []
         self._stroke_ctx = self.make_stroke_ctx(button)
 
         ctx = self._stroke_ctx
         self._fast_line = (ctx["hardness"] >= 100 and ctx["mode"] == "Normal"
                            and ctx["alpha"] == 255 and not ctx["eraser"]
-                           and not ctx["clone"] and ctx["shape"] == "Round")
+                           and not ctx["clone"] and ctx["shape"] == "Round"
+                           and ctx["tool"] not in ("Spray",)
+                           and not ctx.get("alpha_lock"))
 
         if self.current_tool in STAMP_TOOLS:
             dirty = self.stamp_at(x, y, ctx)
             if dirty:
                 self.queue_display_update(dirty)
         return "break" if button == 3 else None
+
+    def handle_multiclick_start(self, x, y, button):
+        if self._mc_snapshot is None:
+            self._mc_snapshot = self.active_image()
+            self._mc_layer = self.active_layer
+            self.layers[self.active_layer]["image"] = self._mc_snapshot.copy()
+            self._mc_points = []
+        if button == 3:
+            if self.current_tool == "Polygon":
+                self.finish_polygon()
+            else:
+                self._mc_cancel()
+            return "break"
+        if self.current_tool == "Polygon":
+            pts = self._mc_points
+            if pts and math.hypot(x - pts[0][0], y - pts[0][1]) < 10:
+                self.finish_polygon()
+                return "break"
+            pts.append((x, y))
+            self.draw_multiclick_preview()
+        else:
+            pts = self._mc_points
+            pts.append((x, y))
+            self.draw_multiclick_preview()
+            if len(pts) >= 3:
+                self.finish_curve()
+        return "break"
+
+    def draw_multiclick_preview(self):
+        self.canvas.delete("multiclick_preview")
+        pts = self._mc_points or []
+        if not pts:
+            return
+        coords = []
+        for px, py in pts:
+            coords.extend((px * self.zoom, py * self.zoom))
+        if self.current_tool == "Polygon" and len(pts) >= 2:
+            self.canvas.create_line(*coords, fill="#ffffff", width=1,
+                                    dash=(3, 3), tags=("multiclick_preview",))
+            if len(pts) >= 3:
+                self.canvas.create_line(coords[-2], coords[-1],
+                                        coords[0], coords[1],
+                                        fill="#ffffff", width=1, dash=(3, 3),
+                                        tags=("multiclick_preview",))
+        else:
+            self.canvas.create_line(*coords, fill="#ffffff", width=1,
+                                    dash=(3, 3), tags=("multiclick_preview",))
+        self.raise_overlays()
+
+    def _mc_finish(self, description):
+        if self._mc_snapshot is not None:
+            state = self.capture_state(light=False)
+            state["layers"][self._mc_layer]["image"] = self._mc_snapshot
+            self.push_state(state, description)
+        self._mc_cleanup()
+
+    def _mc_cleanup(self):
+        self._mc_snapshot = None
+        self._mc_layer = None
+        self._mc_points = None
+        if hasattr(self, "canvas"):
+            self.canvas.delete("multiclick_preview")
+
+    def _mc_cancel(self):
+        if self._mc_snapshot is not None:
+            self.layers[self._mc_layer]["image"] = self._mc_snapshot.copy()
+            self.queue_display_update((0, 0, self.workspace_width, self.workspace_height))
+            self.flush_display_now()
+            self.update_layer_thumbnail()
+            self.update_layer_highlight()
+        self._mc_cleanup()
+
+    def finish_polygon(self):
+        pts = self._mc_points or []
+        if len(pts) < 3:
+            self._mc_cancel()
+            return
+        self._mc_finish("Polygon")
+        draw = ImageDraw.Draw(self.active_image())
+        color = self.get_draw_color()
+        ipoly = [(int(px), int(py)) for px, py in pts]
+        if self.fill_var.get() == "Filled":
+            draw.polygon(ipoly, fill=color)
+        else:
+            draw.polygon(ipoly, outline=color, width=self.brush_size)
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        box = (max(0, min(xs) - self.brush_size),
+               max(0, min(ys) - self.brush_size),
+               min(self.workspace_width, max(xs) + self.brush_size + 1),
+               min(self.workspace_height, max(ys) + self.brush_size + 1))
+        self.update_display_region(box)
+        self.update_layer_thumbnail()
+        self.update_layer_highlight()
+        self.update_status()
+
+    def finish_curve(self):
+        pts = self._mc_points or []
+        if len(pts) < 3:
+            self._mc_cancel()
+            return
+        self._mc_finish("Curve")
+        bezier = quadratic_bezier_points(pts[0], pts[1], pts[2], 48)
+        draw = ImageDraw.Draw(self.active_image())
+        color = self.get_draw_color()
+        try:
+            draw.line([(int(x), int(y)) for x, y in bezier],
+                      fill=color, width=self.brush_size, joint="curve")
+        except Exception:
+            draw.line([(int(x), int(y)) for x, y in bezier],
+                      fill=color, width=self.brush_size)
+        xs = [p[0] for p in bezier]
+        ys = [p[1] for p in bezier]
+        box = (max(0, min(xs) - self.brush_size),
+               max(0, min(ys) - self.brush_size),
+               min(self.workspace_width, max(xs) + self.brush_size + 1),
+               min(self.workspace_height, max(ys) + self.brush_size + 1))
+        self.update_display_region(box)
+        self.update_layer_thumbnail()
+        self.update_layer_highlight()
+        self.update_status()
 
     def paint(self, event):
         self.update_cursor(event)
@@ -2580,6 +3393,16 @@ class Paintira:
             return "break"
         raw_x, raw_y = self.canvas_to_image(event)
         self.last_mouse_image = (raw_x, raw_y)
+        if self.current_tool in MULTICLICK_TOOLS:
+            return "break"
+        if self.text_dragging and self.select_start is not None:
+            self.canvas.delete("text_preview")
+            sx, sy = self.select_start
+            self.canvas.create_rectangle(sx * self.zoom, sy * self.zoom,
+                                         raw_x * self.zoom, raw_y * self.zoom,
+                                         outline="#00ff88", width=1, dash=(5, 3),
+                                         tags=("text_preview",))
+            return "break"
         if self.selection_in_progress and self.select_start is not None:
             self.update_selection_preview(raw_x, raw_y)
             return "break"
@@ -2607,6 +3430,8 @@ class Paintira:
         return "break"
 
     def stop_paint(self, event):
+        if self.current_tool in MULTICLICK_TOOLS:
+            return "break"
         if self._stroke_timer is not None:
             try:
                 self.root.after_cancel(self._stroke_timer)
@@ -2622,6 +3447,22 @@ class Paintira:
             return "break"
         x, y = self.canvas_to_image(event)
         self.last_mouse_image = (x, y)
+        if self.text_dragging:
+            tx, ty = self.canvas_to_image(event)
+            sx, sy = self.select_start
+            x0, y0 = min(sx, tx), min(sy, ty)
+            x1, y1 = max(sx, tx) + 1, max(sy, ty) + 1
+            if x1 - x0 < 12 or y1 - y0 < 8:
+                x0, y0 = sx - 90, sy - 30
+                x1, y1 = sx + 90, sy + 30
+            x0 = max(0, x0); y0 = max(0, y0)
+            x1 = min(self.workspace_width, x1); y1 = min(self.workspace_height, y1)
+            self.canvas.delete("text_preview")
+            self.text_dragging = False
+            self.select_start = None
+            self.start_x = self.start_y = None
+            self._begin_text_edit((x0, y0, x1, y1))
+            return "break"
         if self.selection_in_progress and self.select_start is not None:
             self.finish_selection(x, y)
             return "break"
@@ -2659,22 +3500,67 @@ class Paintira:
                 m = max(abs(dx), abs(dy))
                 ex = self.start_x + (1 if dx >= 0 else -1) * m
                 ey = self.start_y + (1 if dy >= 0 else -1) * m
+            sx, sy = self.start_x, self.start_y
             if self.current_tool == "Line":
-                draw.line((self.start_x, self.start_y, ex, ey),
-                          fill=color, width=self.brush_size)
-                dirty = (min(self.start_x, ex) - self.brush_size,
-                         min(self.start_y, ey) - self.brush_size,
-                         max(self.start_x, ex) + self.brush_size + 1,
-                         max(self.start_y, ey) + self.brush_size + 1)
+                draw.line((sx, sy, ex, ey), fill=color, width=self.brush_size)
+                dirty = (min(sx, ex) - self.brush_size,
+                         min(sy, ey) - self.brush_size,
+                         max(sx, ex) + self.brush_size + 1,
+                         max(sy, ey) + self.brush_size + 1)
             else:
-                left, top = min(self.start_x, ex), min(self.start_y, ey)
-                right, bottom = max(self.start_x, ex) + 1, max(self.start_y, ey) + 1
+                left, top = min(sx, ex), min(sy, ey)
+                right, bottom = max(sx, ex) + 1, max(sy, ey) + 1
                 box = (left, top, right, bottom)
-                if self.fill_var.get() == "Filled":
-                    (draw.rectangle if self.current_tool == "Rectangle" else draw.ellipse)(box, fill=color)
-                else:
-                    (draw.rectangle if self.current_tool == "Rectangle" else draw.ellipse)(
-                        box, outline=color, width=self.brush_size)
+                filled = self.fill_var.get() == "Filled"
+                if self.current_tool == "Rectangle":
+                    if filled:
+                        draw.rectangle(box, fill=color)
+                    else:
+                        draw.rectangle(box, outline=color, width=self.brush_size)
+                elif self.current_tool == "Ellipse":
+                    if filled:
+                        draw.ellipse(box, fill=color)
+                    else:
+                        draw.ellipse(box, outline=color, width=self.brush_size)
+                elif self.current_tool == "Rounded Rectangle":
+                    radius = max(4, min(abs(ex - sx), abs(ey - sy)) // 4)
+                    try:
+                        if filled:
+                            draw.rounded_rectangle(box, radius=radius, fill=color)
+                        else:
+                            draw.rounded_rectangle(box, radius=radius,
+                                                   outline=color, width=self.brush_size)
+                    except Exception:
+                        if filled:
+                            draw.rectangle(box, fill=color)
+                        else:
+                            draw.rectangle(box, outline=color, width=self.brush_size)
+                elif self.current_tool == "Star":
+                    cx = (sx + ex) / 2
+                    cy = (sy + ey) / 2
+                    outer = max(abs(ex - sx), abs(ey - sy)) / 2
+                    inner = outer * 0.45
+                    pts = [(int(px), int(py)) for px, py in
+                           star_polygon(cx, cy, outer, inner, 5)]
+                    if filled:
+                        draw.polygon(pts, fill=color)
+                    else:
+                        draw.polygon(pts, outline=color, width=self.brush_size)
+                elif self.current_tool == "Heart":
+                    cx = (sx + ex) / 2
+                    cy = (sy + ey) / 2
+                    size = max(abs(ex - sx), abs(ey - sy))
+                    pts = [(int(px), int(py)) for px, py in
+                           heart_polygon(cx, cy, size)]
+                    if filled:
+                        draw.polygon(pts, fill=color)
+                    else:
+                        draw.polygon(pts, outline=color, width=self.brush_size)
+                elif self.current_tool == "Arrow":
+                    draw.line((sx, sy, ex, ey), fill=color, width=self.brush_size)
+                    head = [(int(px), int(py)) for px, py in
+                            arrow_head(sx, sy, ex, ey, max(10, self.brush_size * 3))]
+                    draw.polygon(head, fill=color)
                 dirty = (left - self.brush_size, top - self.brush_size,
                          right + self.brush_size, bottom + self.brush_size)
             self.update_display_region(dirty)
@@ -2702,15 +3588,39 @@ class Paintira:
             m = max(abs(dx), abs(dy))
             ex = self.start_x + (1 if dx >= 0 else -1) * m
             ey = self.start_y + (1 if dy >= 0 else -1) * m
-        coords = [v * self.zoom for v in (self.start_x, self.start_y, ex, ey)]
+        sx, sy = self.start_x, self.start_y
         width = max(1, int(self.brush_size * self.zoom))
         color = self.secondary_color if self.stroke_button == 3 else self.current_color
+        z = self.zoom
         if self.current_tool == "Line":
-            self.preview_id = self.canvas.create_line(*coords, fill=color, width=width)
-        elif self.current_tool == "Rectangle":
-            self.preview_id = self.canvas.create_rectangle(*coords, outline=color, width=width)
-        else:
-            self.preview_id = self.canvas.create_oval(*coords, outline=color, width=width)
+            self.preview_id = self.canvas.create_line(sx * z, sy * z, ex * z, ey * z,
+                                                      fill=color, width=width)
+        elif self.current_tool == "Rectangle" or self.current_tool == "Rounded Rectangle":
+            self.preview_id = self.canvas.create_rectangle(sx * z, sy * z,
+                                                           ex * z, ey * z,
+                                                           outline=color, width=width)
+        elif self.current_tool == "Ellipse":
+            self.preview_id = self.canvas.create_oval(sx * z, sy * z,
+                                                      ex * z, ey * z,
+                                                      outline=color, width=width)
+        elif self.current_tool == "Star":
+            cx = (sx + ex) / 2
+            cy = (sy + ey) / 2
+            outer = max(abs(ex - sx), abs(ey - sy)) / 2
+            pts = [v * z for p in star_polygon(cx, cy, outer, outer * 0.45, 5)
+                   for v in p]
+            self.preview_id = self.canvas.create_polygon(*pts, outline=color,
+                                                         width=width, fill="")
+        elif self.current_tool == "Heart":
+            cx = (sx + ex) / 2
+            cy = (sy + ey) / 2
+            size = max(abs(ex - sx), abs(ey - sy))
+            pts = [v * z for p in heart_polygon(cx, cy, size) for v in p]
+            self.preview_id = self.canvas.create_polygon(*pts, outline=color,
+                                                         width=width, fill="")
+        elif self.current_tool == "Arrow":
+            self.preview_id = self.canvas.create_line(sx * z, sy * z, ex * z, ey * z,
+                                                      fill=color, width=width)
         self.raise_overlays()
 
     def apply_gradient(self, x0, y0, x1, y1):
@@ -2719,6 +3629,8 @@ class Paintira:
             gtype = self.gradient_type_var.get()
             if gtype == "Radial":
                 grad = ImageDraw.radial_gradient("L")
+            elif gtype in ("Conical", "Diamond"):
+                grad = make_gradient_l(gtype)
             else:
                 grad = ImageDraw.linear_gradient("L")
                 dx = x1 - x0
@@ -2732,6 +3644,9 @@ class Paintira:
                                         white=self.current_color).convert("RGBA")
             layer = self.active_image()
             mask = self.selection_mask if self.selection_mask is not None else None
+            if layer.get("alpha_lock", False):
+                al = layer.getchannel("A")
+                colored.putalpha(ImageChops.multiply(colored.getchannel("A"), al))
             layer.paste(colored, (0, 0), mask)
         except Exception:
             pass
@@ -2844,7 +3759,7 @@ class Paintira:
     def make_magic_wand_selection(self, x, y):
         source = self.composite_image().convert("RGB")
         marker = (0, 255, 0)
-        for _ in range(48):
+        for _ in range(96):
             if not self.marker_present(source, marker):
                 break
             marker = (random.randrange(256), random.randrange(256), random.randrange(256))
@@ -2877,7 +3792,7 @@ class Paintira:
         self.set_selection_mask(mask, "Rectangle Select", None, feather=False)
 
     def modify_selection(self, kind):
-        if self.selection_mask is None:
+        if self.selection_mask is None and kind not in ("Opaque",):
             messagebox.showinfo("Selection", "Create a selection first.")
             return
         mask = self.selection_mask
@@ -2890,10 +3805,107 @@ class Paintira:
         elif kind == "Feather":
             radius = max(0, min(40, int(self.feather_var.get())))
             mask = mask.filter(ImageFilter.GaussianBlur(radius)) if radius else mask
+        elif kind == "Border":
+            thick = simpledialog.askinteger("Border Selection", "Thickness (px):",
+                                            initialvalue=2, minvalue=1, maxvalue=50)
+            if thick is None:
+                return
+            eroded = mask.filter(ImageFilter.MinFilter(thick * 2 + 1))
+            mask = ImageChops.subtract(mask, eroded)
+        elif kind == "Opaque":
+            mask = self.active_image().getchannel("A").point(lambda p: 255 if p > 0 else 0)
         else:
             return
         self.set_selection_mask(mask, self.selection_shape or "Rectangle Select",
                                 None, feather=False)
+
+    def stroke_selection(self):
+        if self.selection_mask is None:
+            messagebox.showinfo("Selection", "Create a selection first.")
+            return
+        if self.active_layer_locked():
+            self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+            return
+        self.save_history("Stroke Selection")
+        border = ImageChops.subtract(self.selection_mask,
+                                     self.selection_mask.filter(ImageFilter.MinFilter(5)))
+        if border.getbbox() is None:
+            border = self.selection_mask
+        r, g, b, a = self.get_draw_color()
+        stamp = Image.new("RGBA", (self.workspace_width, self.workspace_height), (r, g, b, 0))
+        stamp.putalpha(border.point(lambda p, al=a: p * al // 255))
+        layer = self.active_image()
+        if layer.get("alpha_lock", False):
+            stamp.putalpha(ImageChops.multiply(stamp.getchannel("A"), layer.getchannel("A")))
+        layer.alpha_composite(stamp)
+        box = border.getbbox()
+        if box:
+            self.queue_display_update(box)
+        self.flush_display_now()
+        self.update_layer_thumbnail()
+        self.update_layer_highlight()
+        self.update_status()
+
+    def paste_clipped(self, target, source, dest):
+        x, y = int(dest[0]), int(dest[1])
+        w, h = target.size
+        sx, sy = max(0, -x), max(0, -y)
+        dx, dy = max(0, x), max(0, y)
+        cw = min(source.width - sx, w - dx)
+        ch = min(source.height - sy, h - dy)
+        if cw <= 0 or ch <= 0:
+            return
+        target.paste(source.crop((sx, sy, sx + cw, sy + ch)), (dx, dy))
+
+    def transform_selection_content(self, kind):
+        if self.selection_mask is None or self.selection_box is None:
+            messagebox.showinfo("Selection", "Create a selection first.")
+            return
+        if self.active_layer_locked():
+            self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+            return
+        box = self.selection_box
+        img = self.active_image()
+        m = self.selection_mask
+        crop = img.crop(box)
+        omcrop = m.crop(box)
+        if kind == "Rotate 90 CW":
+            op = TRANS.ROTATE_270
+        elif kind == "Rotate 90 CCW":
+            op = TRANS.ROTATE_90
+        elif kind == "Flip Horizontal":
+            op = TRANS.FLIP_LEFT_RIGHT
+        else:
+            op = TRANS.FLIP_TOP_BOTTOM
+        crop = crop.transpose(op)
+        mcrop = omcrop.transpose(op)
+        nw, nh = crop.size
+        cx = (box[0] + box[2]) // 2
+        cy = (box[1] + box[3]) // 2
+        nx0 = cx - nw // 2
+        ny0 = cy - nh // 2
+        self.save_history(f"{kind} Selection")
+        inv = ImageChops.subtract(Image.new("L", omcrop.size, 255), omcrop)
+        old = img.crop(box)
+        old.putalpha(ImageChops.multiply(old.getchannel("A"), inv))
+        img.paste(old, box)
+        self.paste_clipped(img, crop, (nx0, ny0))
+        newmask = Image.new("L", (self.workspace_width, self.workspace_height), 0)
+        self.paste_clipped(newmask, mcrop, (nx0, ny0))
+        self.selection_mask = newmask
+        self.selection_box = newmask.getbbox()
+        oldbox = box
+        if self.selection_box is None:
+            self.clear_selection()
+            newbox = oldbox
+        else:
+            newbox = self.selection_box
+            self.redraw_selection_overlay()
+        self.queue_display_update(union_boxes(oldbox, newbox))
+        self.flush_display_now()
+        self.update_layer_thumbnail()
+        self.update_layer_highlight()
+        self.update_status()
 
     def copy_selection(self):
         base = self.composite_image() if self.copy_merged_var.get() else self.active_image()
@@ -2908,6 +3920,9 @@ class Paintira:
                               "box": (0, 0, self.workspace_width, self.workspace_height)}
 
     def cut_selection(self):
+        if self.active_layer_locked():
+            self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+            return
         self.copy_selection()
         if not self.clipboard:
             return
@@ -2947,6 +3962,9 @@ class Paintira:
     def paste_selection(self):
         if not self.clipboard:
             return
+        if not self.paste_new_layer_var.get() and self.active_layer_locked():
+            self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+            return
         box = self.clipboard["box"]
         source = self.clipboard["image"]
         if self.paste_at_cursor_var.get():
@@ -2974,6 +3992,9 @@ class Paintira:
     def delete_selection(self):
         if self.selection_mask is None:
             self.clear_active_layer()
+            return
+        if self.active_layer_locked():
+            self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
             return
         self.save_history("Clear Selection")
         box = self.selection_box
@@ -3039,6 +4060,12 @@ class Paintira:
         return aborted
 
     def cancel_shape(self, event=None):
+        if self.text_editing:
+            self.cancel_text_edit()
+            return "break"
+        if self._mc_snapshot is not None:
+            self._mc_cancel()
+            return "break"
         if self.cancel_move():
             return "break"
         if self.selection_in_progress:
@@ -3068,7 +4095,9 @@ class Paintira:
                  "image": l["image"] if light else l["image"].copy(),
                  "visible": l["visible"],
                  "opacity": l.get("opacity", 255),
-                 "mode": l.get("mode", "Normal")}
+                 "mode": l.get("mode", "Normal"),
+                 "locked": l.get("locked", False),
+                 "alpha_lock": l.get("alpha_lock", False)}
                 for l in self.layers
             ],
             "active": self.active_layer,
@@ -3088,6 +4117,8 @@ class Paintira:
         self.refresh_history()
 
     def save_history(self, description="Action", detach=True):
+        if self.text_editing and not self._committing_text:
+            self.commit_text()
         state = self.capture_state(light=True)
         self.push_state(state, description)
         if detach:
@@ -3106,7 +4137,9 @@ class Paintira:
         self.layers = [
             {"name": l["name"], "image": l["image"].copy(),
              "visible": l["visible"], "opacity": l.get("opacity", 255),
-             "mode": l.get("mode", "Normal")}
+             "mode": l.get("mode", "Normal"),
+             "locked": l.get("locked", False),
+             "alpha_lock": l.get("alpha_lock", False)}
             for l in state["layers"]
         ]
         self.active_layer = min(state["active"], len(self.layers) - 1)
@@ -3121,7 +4154,10 @@ class Paintira:
         self.update_status()
 
     def undo(self):
+        if self.text_editing:
+            self.commit_text()
         self.abort_stroke()
+        self._mc_cancel()
         self.cancel_pending_display()
         if not self.undo_stack:
             return
@@ -3131,7 +4167,10 @@ class Paintira:
         self.refresh_history()
 
     def redo(self):
+        if self.text_editing:
+            self.commit_text()
         self.abort_stroke()
+        self._mc_cancel()
         self.cancel_pending_display()
         if not self.redo_stack:
             return
@@ -3150,6 +4189,27 @@ class Paintira:
             self.history_list.selection_clear(0, "end")
             self.history_list.selection_set("end")
             self.history_list.see("end")
+
+    def history_seek(self, event):
+        if self.text_editing:
+            self.commit_text()
+        if not self.undo_stack:
+            return
+        try:
+            idx = self.history_list.nearest(event.y)
+        except tk.TclError:
+            return
+        if not (0 <= idx < len(self.undo_stack)):
+            return
+        self.abort_stroke()
+        self._mc_cancel()
+        self.cancel_pending_display()
+        self.undo_stack = self.undo_stack[:idx + 1]
+        self.history_labels = self.history_labels[:idx + 1]
+        self.redo_stack.clear()
+        self.redo_labels.clear()
+        self.restore_state(self.undo_stack[-1])
+        self.refresh_history()
 
     def make_thumbnail(self, image):
         key = (id(image), image.size)
@@ -3219,6 +4279,10 @@ class Paintira:
                 self.root.after_idle(lambda: self.toggle_layer_visibility(idx))
                 return "break"
 
+            def toggle_alpha(event, idx=index):
+                self.root.after_idle(lambda: self.toggle_alpha_lock(idx))
+                return "break"
+
             def on_row_enter(e, f=frame):
                 if f["bg"] == PANEL:
                     f.configure(bg=HOVER)
@@ -3243,7 +4307,11 @@ class Paintira:
             name.pack(side="left", padx=4)
             name.bind("<Button-1>", select_layer)
             name.bind("<Double-Button-1>", lambda e: self.rename_layer())
-            self.layer_rows[index] = (frame, vis, thumb, name)
+            al = tk.Label(frame, text="A", bg=background, fg=foreground,
+                          font=("Segoe UI", 9, "bold"), cursor="hand2")
+            al.pack(side="right", padx=(0, 5))
+            al.bind("<Button-1>", toggle_alpha)
+            self.layer_rows[index] = (frame, vis, thumb, name, al)
             if hasattr(self, "right_scroll"):
                 self.right_scroll.bind_widget(frame)
         self.sync_layer_opacity_ui()
@@ -3251,7 +4319,9 @@ class Paintira:
     def layer_display_name(self, layer):
         op = int(layer.get("opacity", 255))
         mode = layer.get("mode", "Normal")
-        text = layer["name"]
+        text = ("🔒 " if layer.get("locked", False) else "") + layer["name"]
+        if layer.get("alpha_lock", False):
+            text += " [A]"
         if mode != "Normal":
             text += f" [{mode}]"
         if op < 255:
@@ -3262,14 +4332,15 @@ class Paintira:
         for idx, row in self.layer_rows.items():
             if not (0 <= idx < len(self.layers)):
                 continue
-            frame, vis, thumb, name = row
+            frame, vis, thumb, name, al = row
             is_active = idx == self.active_layer
             bg = ACCENT if is_active else PANEL
             fg = "#ffffff" if is_active else TEXT
             frame.configure(bg=bg)
-            for widget in (vis, thumb, name):
+            for widget in (vis, thumb, name, al):
                 widget.configure(bg=bg, fg=fg)
             vis.configure(text="👁" if self.layers[idx]["visible"] else "🚫")
+            al.configure(fg=ACCENT if self.layers[idx].get("alpha_lock", False) else TEXT_DIM)
             name.configure(text=self.layer_display_name(self.layers[idx]))
         self.raise_overlays()
 
@@ -3344,7 +4415,17 @@ class Paintira:
         self.update_layer_highlight()
         self.update_status()
 
+    def toggle_alpha_lock(self, index):
+        if not (0 <= index < len(self.layers)):
+            return
+        self.layers[index]["alpha_lock"] = not self.layers[index].get("alpha_lock", False)
+        self.update_layer_highlight()
+        self.update_status()
+
     def flip_active_layer(self, direction):
+        if self.active_layer_locked():
+            self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+            return
         self.save_history("Flip Layer")
         image = self.active_image()
         if direction == "H":
@@ -3356,6 +4437,16 @@ class Paintira:
         self.update_layer_thumbnail()
         self.update_layer_highlight()
         self.update_status()
+
+    def toggle_layer_lock(self, index=None):
+        if index is None:
+            index = self.active_layer
+        if not (0 <= index < len(self.layers)):
+            return
+        self.layers[index]["locked"] = not self.layers[index].get("locked", False)
+        self.update_layer_highlight()
+        self.update_status()
+        self.update_layer_thumbnail(index)
 
     def add_layer(self):
         self.save_history("Add Layer")
@@ -3373,6 +4464,8 @@ class Paintira:
                                            source["visible"],
                                            source.get("opacity", 255),
                                            source.get("mode", "Normal")))
+        self.layers[-1]["locked"] = source.get("locked", False)
+        self.layers[-1]["alpha_lock"] = source.get("alpha_lock", False)
         self.active_layer = len(self.layers) - 1
         self.refresh_layers()
         self.rebuild_display()
@@ -3465,6 +4558,9 @@ class Paintira:
     def clear_active_layer(self):
         if self.selection_mask is not None:
             self.delete_selection()
+            return
+        if self.active_layer_locked():
+            self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
             return
         self.save_history("Clear Layer")
         self.layers[self.active_layer]["image"] = Image.new(
@@ -3617,7 +4713,109 @@ class Paintira:
         self.rebuild_display()
         self.update_status()
 
+    def show_histogram(self):
+        if self.hist_window is not None and self.hist_window.winfo_exists():
+            self.hist_window.destroy()
+        self.hist_window = tk.Toplevel(self.root)
+        self.hist_window.title("Histogram")
+        self.hist_window.configure(bg=PANEL)
+        self.hist_window.geometry("360x260")
+        self.hist_window.resizable(False, False)
+        cv = tk.Canvas(self.hist_window, width=320, height=170, bg=HEADER,
+                       highlightthickness=0)
+        cv.pack(padx=12, pady=(12, 4))
+        merged = self.composite_image().convert("L")
+        hist = merged.histogram()
+        maxv = max(hist) or 1
+        for i, v in enumerate(hist):
+            h = max(1, int(v / maxv * 150))
+            cv.create_rectangle(i * 1.2 + 8, 160 - h, i * 1.2 + 10.2, 160,
+                                fill=ACCENT, outline="")
+        cv.create_line(8, 160, 312, 160, fill="#8f8fa3")
+        info = (f"Średnia: {sum(v * i for i, v in enumerate(hist)) // (sum(hist) or 1)}   "
+                f"Minimum: {next((i for i, v in enumerate(hist) if v), 0)}   "
+                f"Maksimum: {max(i for i, v in enumerate(hist) if v)}")
+        tk.Label(self.hist_window, text=info, bg=PANEL, fg=TEXT,
+                 font=("Consolas", 9)).pack(pady=(0, 4))
+        ttk.Button(self.hist_window, text="Odśwież", command=self.show_histogram).pack(pady=(0, 10))
+
+    def apply_channel_mixer(self):
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Channel Mixer")
+        dlg.configure(bg=PANEL)
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        dlg.grab_set()
+        weights = [[100, 0, 0], [0, 100, 0], [0, 0, 100]]
+        vars9 = []
+        for row in range(3):
+            tk.Label(dlg, text=["Red out", "Green out", "Blue out"][row],
+                     bg=PANEL, fg="#ffffff", font=("Segoe UI", 9, "bold")).grid(
+                row=row, column=0, padx=8, pady=4, sticky="w")
+            for col in range(3):
+                v = tk.IntVar(value=weights[row][col])
+                tk.Scale(dlg, from_=-100, to=200, orient="horizontal", variable=v,
+                         bg=PANEL, fg=TEXT, troughcolor=HEADER,
+                         highlightthickness=0, length=90, showvalue=False).grid(
+                    row=row, column=col + 1, padx=4, pady=4)
+                tk.Label(dlg, textvariable=v, bg=PANEL, fg=TEXT_DIM,
+                         width=4).grid(row=row, column=col + 4, padx=(0, 6))
+                vars9.append(v)
+        tk.Label(dlg, text="  R      G      B", bg=PANEL, fg=TEXT_DIM,
+                 font=("Consolas", 8)).grid(row=3, column=1, columnspan=4, sticky="w")
+
+        def reset():
+            for v, val in zip(vars9, [100, 0, 0, 0, 100, 0, 0, 0, 100]):
+                v.set(val)
+
+        btns = tk.Frame(dlg, bg=PANEL)
+        btns.grid(row=4, column=0, columnspan=5, pady=10)
+        ttk.Button(btns, text="Reset", command=reset).pack(side="left", padx=5)
+
+        def apply():
+            if self.active_layer_locked():
+                messagebox.showwarning("Warstwa zablokowana",
+                                       "Odblokuj warstwę, aby zastosować efekt.", parent=dlg)
+                return
+            w = [[vars9[r * 3 + c].get() for c in range(3)] for r in range(3)]
+            image = self.active_image().convert("RGBA")
+            rgb = image.convert("RGB")
+            a = image.getchannel("A")
+            chans = rgb.split()
+            outs = []
+            for row in w:
+                acc = None
+                for i, wgt in enumerate(row):
+                    if not wgt:
+                        continue
+                    scaled = chans[i].point(lambda p, k=wgt: max(0, min(255, p * k // 100)))
+                    acc = scaled if acc is None else ImageChops.add(acc, scaled)
+                if acc is None:
+                    acc = Image.new("L", image.size, 0)
+                outs.append(acc)
+            new = Image.merge("RGB", outs).convert("RGBA")
+            new.putalpha(a)
+            self.save_history("Channel Mixer")
+            self.layers[self.active_layer]["image"] = new
+            self.composite_cache.clear()
+            self.rebuild_display()
+            self.update_layer_thumbnail()
+            self.update_layer_highlight()
+            self.update_status()
+            dlg.destroy()
+
+        ttk.Button(btns, text="OK", command=apply).pack(side="left", padx=5)
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+
     def apply_effect(self, effect):
+        if self.text_editing:
+            self.commit_text()
+        if self.active_layer_locked():
+            self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+            return
+        if effect == "Channel Mixer":
+            self.apply_channel_mixer()
+            return
         image = self.active_image().convert("RGBA")
         rgb = image.convert("RGB")
         a = image.getchannel("A")
@@ -3646,6 +4844,14 @@ class Paintira:
             if factor is None:
                 return
             new_image = with_alpha(ImageEnhance.Color(rgb).enhance(factor))
+
+        elif effect == "Vibrance":
+            new_image = with_alpha(ImageEnhance.Color(rgb).enhance(1.35))
+
+        elif effect == "Gradient Map":
+            new_image = with_alpha(
+                ImageOps.colorize(ImageOps.grayscale(rgb), self.secondary_color,
+                                  self.current_color))
 
         elif effect == "Auto Contrast":
             new_image = with_alpha(ImageOps.autocontrast(rgb))
@@ -3828,6 +5034,39 @@ class Paintira:
         elif effect == "Noise Reduce":
             new_image = image.filter(ImageFilter.MedianFilter(3))
 
+        elif effect == "Pencil Sketch":
+            gray = ImageOps.grayscale(rgb)
+            sketch = ImageChops.screen(gray, ImageOps.invert(gray).filter(
+                ImageFilter.GaussianBlur(4)))
+            new_image = with_alpha(Image.merge("RGB", (sketch, sketch, sketch)))
+        elif effect == "Old Photo":
+            sep = ImageOps.colorize(ImageOps.grayscale(rgb), "#3a2417", "#e6cfa8")
+            grad = Image.radial_gradient("L").resize(image.size, RESAMPLE_BILINEAR)
+            vig = grad.point(lambda p: int(255 - p * 80 // 100))
+            out = ImageChops.multiply(sep, Image.merge("RGB", (vig, vig, vig)))
+            nw, nh = max(1, image.width // 4), max(1, image.height // 4)
+            small = Image.frombytes("L", (nw, nh), os.urandom(nw * nh)).resize(
+                image.size, RESAMPLE_NEAR)
+            noise = small.point(lambda p: int((p - 128) * 6 / 100))
+            pos = Image.merge("RGB", (noise.point(lambda p: max(0, p)),) * 3)
+            neg = Image.merge("RGB", (noise.point(lambda p: max(0, -p)),) * 3)
+            out = ImageChops.subtract(ImageChops.add(out, pos), neg)
+            new_image = with_alpha(out)
+        elif effect == "Tilt Shift":
+            radius = max(2, min(30, int(self.blur_radius_var.get()) * 2))
+            blurred = image.filter(ImageFilter.GaussianBlur(radius))
+            grad = Image.radial_gradient("L").resize(image.size, RESAMPLE_BILINEAR)
+            new_image = Image.composite(image, blurred, grad)
+        elif effect == "Neon Glow":
+            edges = ImageOps.grayscale(rgb).filter(ImageFilter.FIND_EDGES)
+            edges = ImageOps.invert(edges)
+            glow = ImageOps.colorize(edges, black=self.secondary_color,
+                                     white=self.current_color)
+            new_image = with_alpha(glow)
+        elif effect == "Dream Glow":
+            blurred = image.filter(ImageFilter.GaussianBlur(6))
+            new_image = with_alpha(ImageChops.screen(rgb, blurred))
+
         if new_image is None:
             return
         self.save_history(f"Effect: {effect}")
@@ -3839,6 +5078,9 @@ class Paintira:
         self.update_status()
 
     def clear_all_layers(self):
+        if self.text_editing:
+            self.commit_text()
+        self._mc_cancel()
         self.save_history("New Image")
         self.workspace_width, self.workspace_height = 1000, 700
         self.width_var.set("1000")
@@ -3937,6 +5179,9 @@ class Paintira:
 
         if not result["ok"]:
             return
+        if self.text_editing:
+            self.commit_text()
+        self._mc_cancel()
         self.save_history("New Image")
         self.workspace_width, self.workspace_height = result["w"], result["h"]
         self.width_var.set(str(result["w"]))
@@ -3982,11 +5227,13 @@ class Paintira:
                       * self.zoom * self.zoom) / 1_000_000
         op = int(self.layers[self.active_layer].get("opacity", 255))
         mode = self.layers[self.active_layer].get("mode", "Normal")
+        locked = "🔒" if self.active_layer_locked() else ""
+        al = " [A]" if self.layers[self.active_layer].get("alpha_lock", False) else ""
         info = (
             f"Canvas: {self.workspace_width} x {self.workspace_height} ({mp:.2f} MP)\n"
             f"Display: {self.display_size[0]} x {self.display_size[1]} ({display_mp:.2f} MP)\n"
             f"Zoom: {self.zoom_var.get()}  |  Cap: {self.zoom_cap():.2f}x\n"
-            f"Layers: {len(self.layers)}  |  Active: "
+            f"Layers: {len(self.layers)}  |  Active: {locked}{al} "
             f"{self.layers[self.active_layer]['name']} [{mode}] ({round(op * 100 / 255)}%)\n"
             f"Visible: {sum(1 for l in self.layers if l['visible'])}\n"
             f"Selection: "
@@ -4029,6 +5276,9 @@ class Paintira:
         try:
             with Image.open(path) as img:
                 opened = ImageOps.exif_transpose(img).convert("RGBA")
+            if self.text_editing:
+                self.commit_text()
+            self._mc_cancel()
             self.save_history(f"Open: {os.path.basename(path)}")
             self.workspace_width, self.workspace_height = opened.size
             self.width_var.set(str(self.workspace_width))
@@ -4047,6 +5297,8 @@ class Paintira:
             messagebox.showerror("Open Failed", f"Could not open this image.\n\n{error}")
 
     def quick_save(self):
+        if self.text_editing:
+            self.commit_text()
         if self.file_path:
             self.save_image_to_path(self.file_path)
         else:
@@ -4063,6 +5315,8 @@ class Paintira:
     def save_image_to_path(self, path):
         if not path:
             return
+        if self.text_editing:
+            self.commit_text()
         try:
             merged = self.composite_image()
             ext = os.path.splitext(path)[1].lower()
@@ -4079,12 +5333,29 @@ class Paintira:
         except Exception as error:
             messagebox.showerror("Save Failed", f"Could not save image.\n\n{error}")
 
+    def export_all_layers(self):
+        folder = filedialog.askdirectory(title="Choose export folder")
+        if not folder:
+            return
+        try:
+            for i, layer in enumerate(self.layers):
+                safe = "".join(c for c in layer["name"] if c.isalnum() or c in " _-")
+                if not safe:
+                    safe = f"layer_{i}"
+                path = os.path.join(folder, f"{i:02d}_{safe}.png")
+                layer["image"].save(path)
+            messagebox.showinfo("Export", f"Exported {len(self.layers)} layers to PNG.")
+        except Exception as error:
+            messagebox.showerror("Export Failed", str(error))
+
     def update_status(self):
         if not hasattr(self, "status_label"):
             return
         name = self.layers[self.active_layer]["name"] if self.layers else "None"
         op = int(self.layers[self.active_layer].get("opacity", 255)) if self.layers else 255
         mode = self.layers[self.active_layer].get("mode", "Normal") if self.layers else "Normal"
+        locked = "🔒" if self.active_layer_locked() else ""
+        al = " [A]" if self.layers[self.active_layer].get("alpha_lock", False) else ""
         selection_text = ("Selection: Active" if self.selection_mask is not None
                           else "Selection: None")
         if self.zoom < 1.0 and self.fast_render_var.get():
@@ -4094,13 +5365,15 @@ class Paintira:
         else:
             render = "NEAR"
         grid_text = "Grid: ON" if self.show_grid_var.get() else "Grid: OFF"
+        edit_mark = " | TEXT EDITING" if self.text_editing else ""
         self.status_label.configure(text=(
             f"Tool: {self.current_tool}"
-            f"   |   Layer: {name} [{mode}] ({round(op * 100 / 255)}%)"
+            f"   |   Layer: {locked}{al}{name} [{mode}] ({round(op * 100 / 255)}%)"
             f"   |   Canvas: {self.workspace_width} x {self.workspace_height}"
             f"   |   {selection_text}"
             f"   |   {grid_text}"
             f"   |   {self.zoom_var.get()} / {render}"
+            f"{edit_mark}"
         ))
         self.update_perf_info()
 
@@ -4150,10 +5423,12 @@ class Paintira:
         r.bind("<Control-0>", self.fit_shortcut)
         r.bind("<Control-1>", lambda e: self.zoom_shortcut(1.0))
         r.bind("<Control-2>", lambda e: self.zoom_shortcut(2.0))
+        r.bind("<Control-4>", lambda e: self.zoom_shortcut(4.0))
         r.bind("<Control-plus>", lambda e: self.zoom_shortcut(self.zoom * 1.2))
         r.bind("<Control-equal>", lambda e: self.zoom_shortcut(self.zoom * 1.2))
         r.bind("<Control-minus>", lambda e: self.zoom_shortcut(self.zoom / 1.2))
         r.bind("<F5>", self.rebuild_shortcut)
+        r.bind("<F11>", lambda e: (self.toggle_fullscreen(), "break")[1])
         r.bind("[", lambda e: self.brush_size_delta(-1))
         r.bind("]", lambda e: self.brush_size_delta(1))
         r.bind("{", lambda e: self.brush_size_delta(-5))
@@ -4264,6 +5539,7 @@ class Paintira:
         self.size_var.set(str(self.brush_size))
         self.update_status()
         return "break"
+
 if __name__ == "__main__":
     try:
         from tkinterdnd2 import TkinterDnD
@@ -4274,4 +5550,3 @@ if __name__ == "__main__":
     app = Paintira(root)
     root.mainloop()
 # Author: Ździsław Dupensztyc
-
