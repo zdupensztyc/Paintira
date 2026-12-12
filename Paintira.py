@@ -317,7 +317,7 @@ def make_color_wheel_image(size=WHEEL_SIZE):
 class Paintira:
     def __init__(self, root):
         self.root = root
-        self.root.title("Untitled — Paintira 0.8v")
+        self.root.title("Untitled — Paintira 0.9v")
         self.root.geometry("1600x1000")
         self.root.minsize(1200, 800)
         self.root.configure(bg=BG)
@@ -795,7 +795,7 @@ class Paintira:
         m.add_command(label="Image Info (Ctrl+I)", command=self.show_image_info)
         m.add_command(label="Histogram...", command=self.show_histogram)
         m.add_separator()
-        m.add_command(label="Exit", command=self.root.quit)
+        m.add_command(label="Exit", command=self.confirm_exit)
 
         m = tk.Menu(menubar, tearoff=0, bg=PANEL, fg=TEXT)
         menubar.add_cascade(label="Edit", menu=m)
@@ -974,7 +974,7 @@ class Paintira:
         self.flat_button(bar, "⇋", lambda: self.flip_active_layer("H"),
                          width=3, tip="Flip horizontal").pack(side="left", padx=1)
 
-        tk.Label(bar, text="◆ Paintira 0.8v", bg=BAR, fg=ACCENT,
+        tk.Label(bar, text="◆ Paintira 0.9v", bg=BAR, fg=ACCENT,
                  font=("Segoe UI", 10, "bold")).pack(side="right", padx=14)
 
     def show_tool_menu(self, event=None):
@@ -2670,6 +2670,11 @@ class Paintira:
         strength = max(1, min(100, int(self.strength_var.get())))
         user_spacing = max(1, int(self.spacing_var.get()))
         eff_spacing = max(1, min(user_spacing, max(1, size // 2)))
+        if self.current_tool == "Pencil":
+            # A pencil draws one continuous hard line per segment (see
+            # apply_pencil_stamp), not a chain of overlapping round
+            # dabs — spacing is irrelevant, so make each segment one stamp.
+            eff_spacing = 10 ** 9
         return {
             "size": size, "hardness": hardness, "alpha": alpha,
             "color": (r, g, b, alpha), "mode": self.blend_var.get(),
@@ -2961,10 +2966,79 @@ class Paintira:
             dirty = union_boxes(dirty, (cl, ct, cr, cb))
         return dirty
 
+    def apply_pencil_stamp(self, cx, cy, ctx):
+        """Pencil engine: one continuous hard line per segment.
+
+        Unlike the brush (a chain of soft round dabs blended through an
+        alpha mask), the pencil draws a single line from the last
+        position to the current point, width = size, with a square cap
+        at the moving end only — so the stroke looks drawn, not stamped.
+        """
+        if ctx["alpha"] == 0:
+            return None
+        if ctx.get("eraser") and ctx.get("alpha_lock"):
+            return None
+        r, g, b, alpha = ctx["color"]
+        layer = self.active_image()
+        draw = ImageDraw.Draw(layer, "RGBA")
+        fill = (r, g, b, alpha)
+        size = ctx["size"]
+        half = (size - 1) / 2.0
+        lx, ly = self.last_x, self.last_y
+        starts = list(self.symmetry_points(lx, ly, ctx["symmetry"]))
+        ends = list(self.symmetry_points(cx, cy, ctx["symmetry"]))
+        dirty = None
+        for (sx, sy), (px, py) in zip(starts, ends):
+            if ctx.get("alpha_lock"):
+                # draw into a local stamp and multiply with the layer's
+                # alpha, same rule as the brush engine
+                x0 = int(min(sx, px) - size)
+                y0 = int(min(sy, py) - size)
+                x1 = int(max(sx, px) + size + 1)
+                y1 = int(max(sy, py) + size + 1)
+                x0, y0 = max(0, x0), max(0, y0)
+                x1 = min(self.workspace_width, x1)
+                y1 = min(self.workspace_height, y1)
+                if x1 <= x0 or y1 <= y0:
+                    continue
+                stamp = Image.new("RGBA", (x1 - x0, y1 - y0), (0, 0, 0, 0))
+                sdraw = ImageDraw.Draw(stamp)
+                sdraw.line([(sx - x0, sy - y0), (px - x0, py - y0)],
+                           fill=fill, width=size)
+                cl = int(px - half) - x0
+                ct = int(py - half) - y0
+                sdraw.rectangle((cl, ct, cl + size - 1, ct + size - 1), fill=fill)
+                crop = layer.crop((x0, y0, x1, y1))
+                stamp.putalpha(
+                    ImageChops.multiply(stamp.getchannel("A"), crop.getchannel("A")))
+                crop.alpha_composite(stamp)
+                layer.paste(crop, (x0, y0))
+                dirty = union_boxes(dirty, (x0, y0, x1, y1))
+                continue
+            draw.line([(sx, sy), (px, py)], fill=fill, width=size)
+            # cap only at the moving end: covers the pixel gap where the
+            # next segment starts, without double-stamping the joint
+            cl = int(px - half)
+            ct = int(py - half)
+            draw.rectangle((cl, ct, cl + size - 1, ct + size - 1), fill=fill)
+            x0 = min(sx, px) - size
+            y0 = min(sy, py) - size
+            x1 = max(sx, px) + size + 1
+            y1 = max(sy, py) + size + 1
+            dirty = union_boxes(dirty, (x0, y0, x1, y1))
+        if dirty:
+            x0, y0, x1, y1 = dirty
+            dirty = (max(0, x0), max(0, y0),
+                     min(self.workspace_width, x1),
+                     min(self.workspace_height, y1))
+        return dirty
+
     def stamp_at(self, cx, cy, ctx):
         tool = ctx.get("tool", "Brush")
         if ctx.get("clone"):
             return self.apply_clone_stamp(cx, cy, ctx)
+        if tool == "Pencil":
+            return self.apply_pencil_stamp(cx, cy, ctx)
         if tool == "Smudge":
             return self.apply_smudge_stamp(cx, cy, ctx)
         if tool == "Dodge":
@@ -3573,9 +3647,24 @@ class Paintira:
                            and not ctx.get("alpha_lock"))
 
         if self.current_tool in STAMP_TOOLS:
-            dirty = self.stamp_at(x, y, ctx)
-            if dirty:
-                self.queue_display_update(dirty)
+            if self.current_tool == "Pencil":
+                # first dab: mark the start point with a square pencil dot
+                # (no line yet — a line needs a previous position)
+                r, g, b, alpha = ctx["color"]
+                layer = self.active_image()
+                draw = ImageDraw.Draw(layer, "RGBA")
+                half = (ctx["size"] - 1) / 2.0
+                cl = int(x - half)
+                ct = int(y - half)
+                box = (cl, ct, cl + ctx["size"] - 1, ct + ctx["size"] - 1)
+                draw.rectangle(box, fill=(r, g, b, alpha))
+                dirty = (cl, ct, cl + ctx["size"], ct + ctx["size"])
+                if dirty:
+                    self.queue_display_update(dirty)
+            else:
+                dirty = self.stamp_at(x, y, ctx)
+                if dirty:
+                    self.queue_display_update(dirty)
         return "break" if button == 3 else None
 
     def handle_multiclick_start(self, x, y, button):
@@ -5605,6 +5694,8 @@ class Paintira:
         messagebox.showinfo("Image Info", info)
 
     def setup_drag_and_drop(self):
+        # closing the window with X asks Save / Don't save / Cancel too
+        self.root.protocol("WM_DELETE_WINDOW", self.confirm_exit)
         try:
             from tkinterdnd2 import DND_FILES
             self.root.drop_target_register(DND_FILES)
@@ -5662,6 +5753,74 @@ class Paintira:
             self.save_image_to_path(self.file_path)
         else:
             self.save_image()
+
+    def confirm_exit(self):
+        """Ask before closing: Save / Don't save / Cancel (English).
+
+        Shown only when the document has unsaved changes; a clean
+        document closes immediately.
+        """
+        if self.text_editing:
+            self.commit_text()
+        if not self._dirty:
+            self.root.destroy()
+            return
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Unsaved Changes")
+        dlg.configure(bg=PANEL)
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        dlg.grab_set()
+        result = {"action": None}
+
+        def close(action):
+            result["action"] = action
+            dlg.destroy()
+
+        tk.Label(dlg, text="Save changes before closing?",
+                 bg=PANEL, fg=TEXT, font=("Segoe UI", 10)).pack(padx=24, pady=(18, 6))
+        name = os.path.basename(self.file_path) if self.file_path else "Untitled"
+        tk.Label(dlg, text=f"Your changes to \"{name}\" will be lost if you don't save them.",
+                 bg=PANEL, fg=TEXT_DIM, font=("Segoe UI", 9),
+                 wraplength=280, justify="left").pack(padx=24, pady=(0, 14))
+        btns = tk.Frame(dlg, bg=PANEL)
+        btns.pack(pady=(0, 16))
+        save_btn = self.flat_button(btns, "Save", lambda: close("save"))
+        save_btn.configure(font=("Segoe UI", 9, "bold"))
+        self.flat_button(btns, "Don't save", lambda: close("discard"))
+        self.flat_button(btns, "Cancel", lambda: close("cancel"))
+        for b in btns.winfo_children():
+            b.pack_configure(side="left", padx=6)
+        dlg.protocol("WM_DELETE_WINDOW", lambda: close("cancel"))
+        dlg.bind("<Escape>", lambda e: close("cancel"))
+        save_btn.bind("<Return>", lambda e: close("save"))
+        dlg.bind("<Return>", lambda e: close("save"))
+        dlg.bind("<Tab>",
+                 lambda e: (e.widget.tk_focusNext().focus(), "break")[1])
+        self.root.eval('')
+        dlg.update_idletasks()
+        # place the dialog over the main window
+        rx = self.root.winfo_rootx() + (self.root.winfo_width() - dlg.winfo_reqwidth()) // 2
+        ry = self.root.winfo_rooty() + (self.root.winfo_height() - dlg.winfo_reqheight()) // 2
+        dlg.geometry(f"+{max(0, rx)}+{max(0, ry)}")
+        save_btn.focus_set()
+        dlg.wait_window()
+        if result["action"] == "cancel" or result["action"] is None:
+            return
+        if result["action"] == "save":
+            if self.file_path:
+                self.save_image_to_path(self.file_path)
+            else:
+                path = filedialog.asksaveasfilename(
+                    title="Save As", defaultextension=".png",
+                    filetypes=[("PNG Image", "*.png"), ("JPEG Image", "*.jpg *.jpeg"),
+                               ("BMP Image", "*.bmp"), ("GIF Image", "*.gif")])
+                if not path:
+                    return
+                self.save_image_to_path(path)
+            if self._dirty:  # save failed -> keep the app open
+                return
+        self.root.destroy()
 
     def save_image(self):
         path = filedialog.asksaveasfilename(
@@ -5739,7 +5898,7 @@ class Paintira:
         doc = os.path.basename(self.file_path) if self.file_path else "Untitled"
         star = "*" if self._dirty else ""
         try:
-            self.root.title(f"{star}{doc} — Paintira 0.8v")
+            self.root.title(f"{star}{doc} — Paintira 0.9v")
         except tk.TclError:
             pass
         self.update_perf_info()
@@ -5918,7 +6077,7 @@ if __name__ == "__main__":
 
     app = Paintira(root)
 
-    # Hook: zamiast cichego gubienia błędów rysowania pokaż komunikat
+   
     def _report_callback_exception(exc, val, tb):
         msg = "".join(traceback.format_exception(exc, val, tb))
         try:
