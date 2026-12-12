@@ -39,6 +39,7 @@ ALT_MASK = 0x0008 | 0x20000
 CHECKER_TILE = 8
 CHECKER_PERIOD = CHECKER_TILE * 2
 MAX_STAMPS_PER_EVENT = 2048
+AUTOSAVE_INTERVAL_MS = 120_000  # crash-recovery autosave: every 2 minutes
 OVERLAY_CHOP = getattr(ImageChops, "overlay", None)
 
 BLEND_MODES = ["Normal", "Multiply", "Screen", "Overlay",
@@ -317,7 +318,7 @@ def make_color_wheel_image(size=WHEEL_SIZE):
 class Paintira:
     def __init__(self, root):
         self.root = root
-        self.root.title("Untitled — Paintira 0.9v")
+        self.root.title("Untitled — Paintira 1.0")
         self.root.geometry("1600x1000")
         self.root.minsize(1200, 800)
         self.root.configure(bg=BG)
@@ -327,6 +328,8 @@ class Paintira:
         self.zoom = 1.0
         self.file_path = None
         self._dirty = False
+        self.recent_files = []
+        self._autosave_timer = None
 
         self.current_color = "#202020"
         self.secondary_color = "#FFFFFF"
@@ -488,6 +491,7 @@ class Paintira:
         self.max_mp_var = tk.IntVar(value=8)
         self.history_limit_var = tk.IntVar(value=20)
         self.frame_delay_var = tk.IntVar(value=8)
+        self.autosave_var = tk.BooleanVar(value=False)
         self.perf_info_var = tk.StringVar(value="")
 
         self.brush_shape_var = tk.StringVar(value="Round")
@@ -775,6 +779,15 @@ class Paintira:
         m.add_command(label="New Image...", command=self.new_image_dialog)
         m.add_command(label="New 1000 x 700", command=self.clear_all_layers)
         m.add_command(label="Open... (Ctrl+O)", command=self.open_image)
+        m.add_command(label="Import as Layer...", command=self.import_as_layer)
+        if self.recent_files:
+            recent_menu = tk.Menu(m, tearoff=0, bg=PANEL, fg=TEXT,
+                                  activebackground=ACCENT, activeforeground="white")
+            for idx, path in enumerate(self.recent_files[:8], 1):
+                recent_menu.add_command(
+                    label=f"{idx}. {os.path.basename(path)}",
+                    command=lambda p=path: self.open_recent(p))
+            m.add_cascade(label="Open Recent", menu=recent_menu)
         m.add_command(label="Save (Ctrl+S)", command=self.quick_save)
         m.add_command(label="Save As... (Ctrl+Shift+S)", command=self.save_image)
         m.add_separator()
@@ -855,6 +868,7 @@ class Paintira:
         m = tk.Menu(menubar, tearoff=0, bg=PANEL, fg=TEXT)
         menubar.add_cascade(label="Image", menu=m)
         m.add_command(label="Resize Canvas...", command=self.resize_workspace)
+        m.add_command(label="Trim to Content", command=self.trim_to_content)
         m.add_command(label="Scale Image...", command=self.scale_image)
         m.add_command(label="Rotate Arbitrary...", command=self.rotate_arbitrary)
         m.add_command(label="Offset (wrap)...", command=self.offset_image)
@@ -924,11 +938,14 @@ class Paintira:
             ("Edge Enhance", "Edge Enhance"), ("Edge Enhance More", "Edge Enhance More"),
             ("Pixelize", "Pixelize"), ("Grain...", "Grain"),
             ("Noise Reduce", "Noise Reduce"), ("Reflect", "Reflect"),
-            ("Półtony", "Halftone"), ("Bokeh...", "Bokeh"),
+            ("Halftone", "Halftone"), ("Bokeh...", "Bokeh"),
             ("Strengthen", "Strengthen"),
             ("Pencil Sketch", "Pencil Sketch"), ("Old Photo", "Old Photo"),
             ("Tilt Shift", "Tilt Shift"), ("Neon Glow", "Neon Glow"),
             ("Dream Glow", "Dream Glow"),
+            ("Oil Paint", "Oil Paint"), ("Cartoon", "Cartoon"),
+            ("Scanlines", "Scanlines"), ("Thermal", "Thermal"),
+            ("Chrome", "Chrome"), ("Kaleidoscope", "Kaleidoscope"),
         ]:
             m.add_command(label=label, command=lambda e=effect: self.apply_effect(e))
 
@@ -974,7 +991,7 @@ class Paintira:
         self.flat_button(bar, "⇋", lambda: self.flip_active_layer("H"),
                          width=3, tip="Flip horizontal").pack(side="left", padx=1)
 
-        tk.Label(bar, text="◆ Paintira 0.9v", bg=BAR, fg=ACCENT,
+        tk.Label(bar, text="◆ Paintira 1.0", bg=BAR, fg=ACCENT,
                  font=("Segoe UI", 10, "bold")).pack(side="right", padx=14)
 
     def show_tool_menu(self, event=None):
@@ -1096,28 +1113,28 @@ class Paintira:
                     self.text_bg_var.set(picked[1].upper())
                     self.apply_text_style()
             ttk.Button(frame, text="BG…", width=5, command=pick_text_bg).pack(side="left", padx=2)
-            tk.Label(frame, text="Przeciągnij = pole | klik poza = zatwierdź | Esc = anuluj",
+            tk.Label(frame, text="Drag = area | click outside = apply | Esc = cancel",
                      bg=BAR, fg=TEXT_DIM).pack(side="left", padx=10)
         elif tool == "Move":
-            tk.Label(frame, text="Przeciągnij = ruch | Strzałki = nudge (Shift=10)",
+            tk.Label(frame, text="Drag = move | Arrows = nudge (Shift=10)",
                      bg=BAR, fg=TEXT_DIM).pack(side="left", padx=6)
         elif tool == "Eyedropper":
-            tk.Label(frame, text="Lewy = główny | Prawy = wtórny",
+            tk.Label(frame, text="Left = primary | Right = secondary",
                      bg=BAR, fg=TEXT_DIM).pack(side="left", padx=6)
         elif tool == "Pan":
-            tk.Label(frame, text="Przeciągnij, aby przesuwać widok",
+            tk.Label(frame, text="Drag to pan the view",
                      bg=BAR, fg=TEXT_DIM).pack(side="left", padx=6)
         elif tool == "Zoom":
             tk.Label(frame, text="Kliknij = zoom+ | Prawy = zoom−",
                      bg=BAR, fg=TEXT_DIM).pack(side="left", padx=6)
         elif tool in MULTICLICK_TOOLS:
             if tool == "Polygon":
-                hint = "Lewy = punkt | Prawy lub pierwszy punkt = zakończ | Esc = anuluj"
+                hint = "Left = point | Right or first point = finish | Esc = cancel"
             else:
-                hint = "3 kliknięcia: start → punkt kontrolny → koniec | Esc = anuluj"
+                hint = "3 clicks: start -> control point -> end | Esc = cancel"
             tk.Label(frame, text=hint, bg=BAR, fg=TEXT_DIM).pack(side="left", padx=6)
         else:
-            tk.Label(frame, text="Przeciągnij, aby zaznaczyć",
+            tk.Label(frame, text="Drag to select",
                      bg=BAR, fg=TEXT_DIM).pack(side="left", padx=6)
 
     def setup_ui(self):
@@ -1521,6 +1538,40 @@ class Paintira:
         self.flat_button(body, "Reset Brush Defaults", self.reset_brush_defaults).pack(
             fill="x", padx=10, pady=4)
 
+        # one-click brush presets (also available while the panel is
+        # scrolled away — the app stores the current values)
+        presets = [
+            ("Thin Pencil", dict(size=2, hardness=100, opacity=100, spacing=1)),
+            ("Standard", dict(size=8, hardness=80, opacity=100, spacing=15)),
+            ("Soft Round", dict(size=24, hardness=30, opacity=80, spacing=8)),
+            ("Marker", dict(size=32, hardness=100, opacity=90, spacing=20)),
+            ("Airbrush", dict(size=40, hardness=10, opacity=45, spacing=4)),
+        ]
+        grid = tk.Frame(body, bg=PANEL)
+        grid.pack(fill="x", padx=10, pady=(4, 6))
+        for i, (name, values) in enumerate(presets):
+            self.flat_button(grid, name,
+                             lambda v=values: self.apply_brush_preset(v),
+                             width=11).grid(row=i // 3, column=i % 3,
+                                            padx=1, pady=1, sticky="ew")
+        for c in range(3):
+            grid.columnconfigure(c, weight=1)
+
+    def apply_brush_preset(self, values):
+        """Load a brush preset into the live tool settings."""
+        self.size_var.set(values["size"])
+        self.hardness_var.set(values["hardness"])
+        self.opacity_var.set(values["opacity"])
+        self.spacing_var.set(values["spacing"])
+        self.brush_shape_var.set("Round")
+        self.jitter_size_var.set(0)
+        self.jitter_opacity_var.set(0)
+        self.smooth_var.set(30)
+        self.update_brush_from_var()
+        self.update_brush_preview()
+        self.status_label.configure(text=f"Brush preset loaded: "
+                                     f"{values['size']}px / {values['hardness']}% hard")
+
     def update_brush_preview(self):
         if self.brush_preview is None:
             return
@@ -1629,13 +1680,15 @@ class Paintira:
         tk.Label(body, textvariable=self.perf_info_var, bg=PANEL, fg=TEXT_DIM,
                  font=("Consolas", 8), anchor="w", justify="left",
                  wraplength=230).pack(fill="x", padx=10, pady=5)
+        self.make_check(body, "Autosave (every 2 min)", self.autosave_var,
+                        self.apply_performance_settings).pack(fill="x", padx=10, pady=1)
         self.flat_button(body, "Rebuild Display", self.apply_performance_settings).pack(
             fill="x", padx=10, pady=3)
         self.flat_button(body, "Clear Undo History", self.clear_history).pack(
             fill="x", padx=10, pady=3)
 
     def clear_history(self):
-        if not messagebox.askyesno("Clear Undo History", "Usunąć całą historię cofania?"):
+        if not messagebox.askyesno("Clear Undo History", "Delete the entire undo history?"):
             return
         self.undo_stack.clear()
         self.redo_stack.clear()
@@ -1756,7 +1809,7 @@ class Paintira:
             self.right_scroll.bind_widget(notebook)
 
     def build_palettes_tab(self, parent):
-        intro = tk.Label(parent, text="Kliknij próbkę, aby ustawić kolor główny",
+        intro = tk.Label(parent, text="Click a swatch to set the primary color",
                          bg=PANEL, fg=TEXT_DIM, font=("Segoe UI", 8))
         intro.pack(fill="x", padx=8, pady=(6, 2))
         for name, colors in PALETTES.items():
@@ -2555,11 +2608,47 @@ class Paintira:
             self.undo_stack.pop(0)
             if self.history_labels:
                 self.history_labels.pop(0)
+        self.setup_autosave()
         self.refresh_history()
         self.clamp_current_zoom()
         self.sync_zoom_ui()
         self.rebuild_display()
         self.update_perf_info()
+
+    def setup_autosave(self):
+        """(Re)start or stop the crash-recovery autosave timer."""
+        try:
+            enabled = bool(self.autosave_var.get())
+        except (ValueError, tk.TclError):
+            enabled = False
+        if self._autosave_timer is not None:
+            try:
+                self.root.after_cancel(self._autosave_timer)
+            except tk.TclError:
+                pass
+            self._autosave_timer = None
+        if enabled:
+            self._autosave_timer = self.root.after(
+                AUTOSAVE_INTERVAL_MS, self._autosave_tick)
+
+    def _autosave_tick(self):
+        self._autosave_timer = None
+        try:
+            if self.autosave_var.get() and self._dirty:
+                base = self.file_path or "untitled"
+                path = f"{os.path.splitext(base)[0]}.autosave.png"
+                try:
+                    self.composite_image().save(path)
+                    self.status_label.configure(
+                        text=f"Autosaved to {os.path.basename(path)}")
+                except Exception as error:
+                    self.status_label.configure(
+                        text=f"Autosave failed: {error}")
+        except (ValueError, tk.TclError):
+            pass
+        if self.autosave_var.get():
+            self._autosave_timer = self.root.after(
+                AUTOSAVE_INTERVAL_MS, self._autosave_tick)
 
     def update_perf_info(self):
         if not hasattr(self, "perf_info_var"):
@@ -2980,7 +3069,12 @@ class Paintira:
             return None
         r, g, b, alpha = ctx["color"]
         layer = self.active_image()
-        draw = ImageDraw.Draw(layer, "RGBA")
+        # blend modes other than Normal (and alpha lock) go through a
+        # composited stamp — same rule as the brush engine — instead of
+        # a plain RGBA draw that ignores the blend mode
+        composited = (ctx.get("alpha_lock")
+                      or (ctx["mode"] != "Normal" and not ctx.get("eraser")))
+        draw = None if composited else ImageDraw.Draw(layer, "RGBA")
         fill = (r, g, b, alpha)
         size = ctx["size"]
         half = (size - 1) / 2.0
@@ -2989,42 +3083,52 @@ class Paintira:
         ends = list(self.symmetry_points(cx, cy, ctx["symmetry"]))
         dirty = None
         for (sx, sy), (px, py) in zip(starts, ends):
-            if ctx.get("alpha_lock"):
-                # draw into a local stamp and multiply with the layer's
-                # alpha, same rule as the brush engine
-                x0 = int(min(sx, px) - size)
-                y0 = int(min(sy, py) - size)
-                x1 = int(max(sx, px) + size + 1)
-                y1 = int(max(sy, py) + size + 1)
-                x0, y0 = max(0, x0), max(0, y0)
-                x1 = min(self.workspace_width, x1)
-                y1 = min(self.workspace_height, y1)
-                if x1 <= x0 or y1 <= y0:
-                    continue
-                stamp = Image.new("RGBA", (x1 - x0, y1 - y0), (0, 0, 0, 0))
-                sdraw = ImageDraw.Draw(stamp)
-                sdraw.line([(sx - x0, sy - y0), (px - x0, py - y0)],
-                           fill=fill, width=size)
-                cl = int(px - half) - x0
-                ct = int(py - half) - y0
-                sdraw.rectangle((cl, ct, cl + size - 1, ct + size - 1), fill=fill)
-                crop = layer.crop((x0, y0, x1, y1))
-                stamp.putalpha(
-                    ImageChops.multiply(stamp.getchannel("A"), crop.getchannel("A")))
-                crop.alpha_composite(stamp)
-                layer.paste(crop, (x0, y0))
+            if not composited:
+                draw.line([(sx, sy), (px, py)], fill=fill, width=size)
+                # cap only at the moving end: covers the pixel gap where
+                # the next segment starts, without double-stamping it
+                cl = int(px - half)
+                ct = int(py - half)
+                draw.rectangle((cl, ct, cl + size - 1, ct + size - 1), fill=fill)
+                x0 = min(sx, px) - size
+                y0 = min(sy, py) - size
+                x1 = max(sx, px) + size + 1
+                y1 = max(sy, py) + size + 1
                 dirty = union_boxes(dirty, (x0, y0, x1, y1))
                 continue
-            draw.line([(sx, sy), (px, py)], fill=fill, width=size)
-            # cap only at the moving end: covers the pixel gap where the
-            # next segment starts, without double-stamping the joint
-            cl = int(px - half)
-            ct = int(py - half)
-            draw.rectangle((cl, ct, cl + size - 1, ct + size - 1), fill=fill)
-            x0 = min(sx, px) - size
-            y0 = min(sy, py) - size
-            x1 = max(sx, px) + size + 1
-            y1 = max(sy, py) + size + 1
+            # composited path: draw the segment into a local stamp, then
+            # combine it with the layer by the active rules —
+            # alpha lock: multiply coverage with the layer's alpha;
+            # blend mode: blend RGB per-pixel, keep the line's coverage
+            x0 = int(min(sx, px) - size)
+            y0 = int(min(sy, py) - size)
+            x1 = int(max(sx, px) + size + 1)
+            y1 = int(max(sy, py) + size + 1)
+            x0, y0 = max(0, x0), max(0, y0)
+            x1 = min(self.workspace_width, x1)
+            y1 = min(self.workspace_height, y1)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            stamp = Image.new("RGBA", (x1 - x0, y1 - y0), (0, 0, 0, 0))
+            sdraw = ImageDraw.Draw(stamp)
+            lx0, ly0 = sx - x0, sy - y0
+            sdraw.line([(lx0, ly0), (px - x0, py - y0)], fill=fill, width=size)
+            cl = int(px - half) - x0
+            ct = int(py - half) - y0
+            sdraw.rectangle((cl, ct, cl + size - 1, ct + size - 1), fill=fill)
+            crop = layer.crop((x0, y0, x1, y1))
+            if ctx.get("alpha_lock"):
+                stamp.putalpha(ImageChops.multiply(stamp.getchannel("A"),
+                                                    crop.getchannel("A")))
+                crop.alpha_composite(stamp)
+            else:
+                coverage = stamp.getchannel("A")
+                blended = self.blend_rgb(crop.convert("RGB"),
+                                         stamp.convert("RGB"), ctx["mode"])
+                out = blended.convert("RGBA")
+                out.putalpha(coverage)
+                crop.alpha_composite(out)
+            layer.paste(crop, (x0, y0))
             dirty = union_boxes(dirty, (x0, y0, x1, y1))
         if dirty:
             x0, y0, x1, y1 = dirty
@@ -3267,7 +3371,7 @@ class Paintira:
         if self.typing_focus():
             return "break"
         if self.active_layer_locked():
-            self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+            self.status_label.configure(text="Layer is locked — unlock it to edit.")
             return "break"
         step = 10 if (getattr(event, "state", 0) & SHIFT_MASK) else 1
         dx *= step
@@ -3529,12 +3633,12 @@ class Paintira:
             return "break"
         if self.current_tool == "Move":
             if self.active_layer_locked():
-                self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+                self.status_label.configure(text="Layer is locked — unlock it to edit.")
                 return "break"
             return self.start_move(x, y, button)
         if self.current_tool == "Gradient":
             if self.active_layer_locked():
-                self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+                self.status_label.configure(text="Layer is locked — unlock it to edit.")
                 return "break"
             self.select_start = (x, y)
             self.start_x = x
@@ -3569,7 +3673,7 @@ class Paintira:
             if self.text_editing:
                 self.commit_text()
             if self.active_layer_locked():
-                self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+                self.status_label.configure(text="Layer is locked — unlock it to edit.")
                 return "break"
             self.text_dragging = True
             self.select_start = (x, y)
@@ -3580,7 +3684,7 @@ class Paintira:
 
         if self.current_tool in MULTICLICK_TOOLS:
             if self.active_layer_locked():
-                self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+                self.status_label.configure(text="Layer is locked — unlock it to edit.")
                 return "break"
             return self.handle_multiclick_start(x, y, button)
 
@@ -3597,7 +3701,7 @@ class Paintira:
 
         if self.current_tool == "Fill Bucket":
             if self.active_layer_locked():
-                self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+                self.status_label.configure(text="Layer is locked — unlock it to edit.")
                 return "break"
             self.save_history("Fill Bucket")
             try:
@@ -3625,7 +3729,7 @@ class Paintira:
             return "break" if button == 3 else None
 
         if self.active_layer_locked():
-            self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+            self.status_label.configure(text="Layer is locked — unlock it to edit.")
             return "break"
 
         old = self.active_image()
@@ -3649,16 +3753,10 @@ class Paintira:
         if self.current_tool in STAMP_TOOLS:
             if self.current_tool == "Pencil":
                 # first dab: mark the start point with a square pencil dot
-                # (no line yet — a line needs a previous position)
-                r, g, b, alpha = ctx["color"]
-                layer = self.active_image()
-                draw = ImageDraw.Draw(layer, "RGBA")
-                half = (ctx["size"] - 1) / 2.0
-                cl = int(x - half)
-                ct = int(y - half)
-                box = (cl, ct, cl + ctx["size"] - 1, ct + ctx["size"] - 1)
-                draw.rectangle(box, fill=(r, g, b, alpha))
-                dirty = (cl, ct, cl + ctx["size"], ct + ctx["size"])
+                # (no line yet — a line needs a previous position); the
+                # dot goes through the same blend/alpha-lock rules as the
+                # rest of the stroke (draw a zero-length line = the dot)
+                dirty = self.apply_pencil_stamp(x, y, ctx)
                 if dirty:
                     self.queue_display_update(dirty)
             else:
@@ -4241,7 +4339,7 @@ class Paintira:
             messagebox.showinfo("Selection", "Create a selection first.")
             return
         if self.active_layer_locked():
-            self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+            self.status_label.configure(text="Layer is locked — unlock it to edit.")
             return
         self.save_history("Stroke Selection")
         border = ImageChops.subtract(self.selection_mask,
@@ -4279,7 +4377,7 @@ class Paintira:
             messagebox.showinfo("Selection", "Create a selection first.")
             return
         if self.active_layer_locked():
-            self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+            self.status_label.configure(text="Layer is locked — unlock it to edit.")
             return
         box = self.selection_box
         img = self.detach_active()
@@ -4338,7 +4436,7 @@ class Paintira:
 
     def cut_selection(self):
         if self.active_layer_locked():
-            self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+            self.status_label.configure(text="Layer is locked — unlock it to edit.")
             return
         self.copy_selection()
         if not self.clipboard:
@@ -4380,7 +4478,7 @@ class Paintira:
         if not self.clipboard:
             return
         if not self.paste_new_layer_var.get() and self.active_layer_locked():
-            self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+            self.status_label.configure(text="Layer is locked — unlock it to edit.")
             return
         box = self.clipboard["box"]
         source = self.clipboard["image"]
@@ -4412,7 +4510,7 @@ class Paintira:
             self.clear_active_layer()
             return
         if self.active_layer_locked():
-            self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+            self.status_label.configure(text="Layer is locked — unlock it to edit.")
             return
         self.save_history("Clear Selection")
         box = self.selection_box
@@ -4871,7 +4969,7 @@ class Paintira:
 
     def flip_active_layer(self, direction):
         if self.active_layer_locked():
-            self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+            self.status_label.configure(text="Layer is locked — unlock it to edit.")
             return
         self.save_history("Flip Layer")
         image = self.active_image()
@@ -5007,7 +5105,7 @@ class Paintira:
             self.delete_selection()
             return
         if self.active_layer_locked():
-            self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+            self.status_label.configure(text="Layer is locked — unlock it to edit.")
             return
         self.save_history("Clear Layer")
         self.layers[self.active_layer]["image"] = Image.new(
@@ -5179,12 +5277,12 @@ class Paintira:
             cv.create_rectangle(i * 1.2 + 8, 160 - h, i * 1.2 + 10.2, 160,
                                 fill=ACCENT, outline="")
         cv.create_line(8, 160, 312, 160, fill="#8f8fa3")
-        info = (f"Średnia: {sum(v * i for i, v in enumerate(hist)) // (sum(hist) or 1)}   "
+        info = (f"Mean: {sum(v * i for i, v in enumerate(hist)) // (sum(hist) or 1)}   "
                 f"Minimum: {next((i for i, v in enumerate(hist) if v), 0)}   "
-                f"Maksimum: {max(i for i, v in enumerate(hist) if v)}")
+                f"Maximum: {max(i for i, v in enumerate(hist) if v)}")
         tk.Label(self.hist_window, text=info, bg=PANEL, fg=TEXT,
                  font=("Consolas", 9)).pack(pady=(0, 4))
-        ttk.Button(self.hist_window, text="Odśwież", command=self.show_histogram).pack(pady=(0, 10))
+        ttk.Button(self.hist_window, text="Refresh", command=self.show_histogram).pack(pady=(0, 10))
 
     def apply_channel_mixer(self):
         dlg = tk.Toplevel(self.root)
@@ -5222,7 +5320,7 @@ class Paintira:
         def apply():
             if self.active_layer_locked():
                 messagebox.showwarning("Warstwa zablokowana",
-                                       "Odblokuj warstwę, aby zastosować efekt.", parent=dlg)
+                                       "Unlock the layer to apply an effect.", parent=dlg)
                 return
             w = [[vars9[r * 3 + c].get() for c in range(3)] for r in range(3)]
             image = self.active_image().convert("RGBA")
@@ -5258,7 +5356,7 @@ class Paintira:
         if self.text_editing:
             self.commit_text()
         if self.active_layer_locked():
-            self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
+            self.status_label.configure(text="Layer is locked — unlock it to edit.")
             return
         if effect == "Channel Mixer":
             self.apply_channel_mixer()
@@ -5267,6 +5365,10 @@ class Paintira:
         rgb = image.convert("RGB")
         a = image.getchannel("A")
         new_image = None
+        # effects honor the active selection: the filtered result is
+        # composited back only inside the selection mask, so the rest
+        # of the layer stays untouched (Photoshop-style local filters)
+        sel_mask = self.selection_mask if self.selection_mask is not None else None
 
         def with_alpha(out_rgb):
             out = out_rgb.convert("RGBA")
@@ -5514,8 +5616,88 @@ class Paintira:
             blurred = image.filter(ImageFilter.GaussianBlur(6)).convert("RGB")
             new_image = with_alpha(ImageChops.screen(rgb, blurred))
 
+        elif effect == "Oil Paint":
+            # posterize + smooth = painterly blobs
+            small = rgb.filter(ImageFilter.MedianFilter(7))
+            quant = small.point(lambda p: (p // 32) * 32)
+            edges = rgb.filter(ImageFilter.FIND_EDGES).convert("L")
+            edges = edges.point(lambda p: 255 if p > 90 else 0)
+            painterly = Image.composite(
+                Image.new("RGB", rgb.size, (255, 255, 255)), quant, edges)
+            painterly = painterly.filter(ImageFilter.SMOOTH)
+            new_image = with_alpha(painterly)
+        elif effect == "Cartoon":
+            # flat color areas + dark ink outlines
+            flat = rgb.point(lambda p: (p // 48) * 48 + 24)
+            gray = ImageOps.grayscale(rgb)
+            edges = gray.filter(ImageFilter.FIND_EDGES).filter(
+                ImageFilter.GaussianBlur(1)).point(lambda p: 0 if p > 30 else 255)
+            ink = ImageOps.invert(edges).point(lambda p: 255 if p > 200 else 0)
+            cartoon = Image.composite(
+                Image.new("RGB", rgb.size, (0, 0, 0)), flat, ink)
+            new_image = with_alpha(cartoon)
+        elif effect == "Scanlines":
+            # CRT-style horizontal scanlines: even rows dimmed to 55%
+            mask = Image.new("L", rgb.size, 255)
+            mpx = mask.load()
+            for y in range(0, rgb.height, 2):
+                for x in range(rgb.width):
+                    mpx[x, y] = 140
+            new_image = with_alpha(ImageChops.multiply(rgb, mask.convert("RGB")))
+        elif effect == "Thermal":
+            # false-color heatmap: black->purple->red->yellow->white bands
+            gray = ImageOps.grayscale(rgb)
+            bands = []
+            for p in range(256):
+                if p < 51:
+                    bands.append((0, 0, int(p * 5)))
+                elif p < 102:
+                    bands.append((int((p - 51) * 5), 0, int(255 - (p - 51) * 5)))
+                elif p < 153:
+                    bands.append((255, int((p - 102) * 5), 0))
+                elif p < 204:
+                    bands.append((255, 255, int((p - 153) * 5)))
+                else:
+                    v = int((p - 204) * 5)
+                    bands.append((255, min(255, 255 + v - 128), min(255, v)))
+            lut_r = [c[0] for c in bands]
+            lut_g = [c[1] for c in bands]
+            lut_b = [c[2] for c in bands]
+            r, g, b = (gray.copy() for _ in range(3))
+            new_image = with_alpha(Image.merge(
+                "RGB", (r.point(lut_r), g.point(lut_g), b.point(lut_b))))
+        elif effect == "Chrome":
+            # metallic look: grayscale ramp bent by a sine curve
+            gray = ImageOps.grayscale(rgb)
+            lut = [int(127.5 + 127.5 * math.sin(i / 255.0 * math.pi * 2))
+                   for i in range(256)]
+            chrome = gray.point(lut)
+            new_image = with_alpha(Image.merge("RGB", (chrome, chrome, chrome)))
+        elif effect == "Kaleidoscope":
+            # mirrored halves top/bottom + left/right with a hue twist
+            w, h = rgb.size
+            half_v = rgb.crop((0, 0, w // 2, h)).transpose(TRANS.FLIP_LEFT_RIGHT)
+            top = Image.new("RGB", (w, h))
+            top.paste(rgb, (0, 0))
+            top.paste(half_v, (w // 2, 0))
+            half_h = top.crop((0, 0, w, h // 2)).transpose(TRANS.FLIP_TOP_BOTTOM)
+            out = top.copy()
+            out.paste(half_h, (0, h // 2))
+            hsv = out.convert("HSV")
+            hh, ss, vv = hsv.split()
+            hh = hh.point(lambda p: (p + 40) % 256)
+            out = Image.merge("HSV", (hh, ss, vv)).convert("RGB")
+            new_image = with_alpha(out)
+
         if new_image is None:
             return
+        if sel_mask is not None:
+            # composite the filtered image back through the selection
+            # mask: unselected pixels keep their original values; the
+            # mask is resized to the layer in case of any size mismatch
+            if sel_mask.size != image.size:
+                sel_mask = sel_mask.resize(image.size, RESAMPLE_NEAR)
+            new_image = Image.composite(new_image, image, sel_mask)
         self.save_history(f"Effect: {effect}")
         self.layers[self.active_layer]["image"] = new_image
         self.composite_cache.clear()
@@ -5525,6 +5707,8 @@ class Paintira:
         self.update_status()
 
     def clear_all_layers(self):
+        if not self.confirm_discard():
+            return
         if self.text_editing:
             self.commit_text()
         self._mc_cancel()
@@ -5543,6 +5727,8 @@ class Paintira:
         self.update_status()
 
     def new_image_dialog(self):
+        if not self.confirm_discard():
+            return
         dlg = tk.Toplevel(self.root)
         dlg.title("New Image")
         dlg.configure(bg=PANEL)
@@ -5714,6 +5900,8 @@ class Paintira:
             messagebox.showerror("Drop Failed", str(error))
 
     def open_image(self):
+        if not self.confirm_discard():
+            return
         path = filedialog.askopenfilename(
             title="Open Image",
             filetypes=[("Image Files", "*.png *.jpg *.jpeg *.bmp *.gif *.webp"),
@@ -5722,6 +5910,8 @@ class Paintira:
             self.open_image_path(path)
 
     def open_image_path(self, path):
+        if not self.confirm_discard():
+            return
         try:
             with Image.open(path) as img:
                 opened = ImageOps.exif_transpose(img).convert("RGBA")
@@ -5737,6 +5927,7 @@ class Paintira:
             self.active_layer = 1
             self.file_path = path
             self._dirty = False
+            self.push_recent_file(path)
             self.composite_cache.clear()
             self.clear_selection()
             self.refresh_layers()
@@ -5746,6 +5937,92 @@ class Paintira:
         except Exception as error:
             messagebox.showerror("Open Failed", f"Could not open this image.\n\n{error}")
 
+    def open_recent(self, path):
+        """Open a file from the Recent Files menu (keeps the list)."""
+        if not os.path.exists(path):
+            self.recent_files = [p for p in self.recent_files if p != path]
+            self.create_menu()
+            messagebox.showinfo("Recent Files", "That file no longer exists.")
+            return
+        self.open_image_path(path)
+
+    def push_recent_file(self, path):
+        """Track the file in the Recent Files menu (max 8, newest first)."""
+        if path not in self.recent_files:
+            self.recent_files.insert(0, path)
+            del self.recent_files[8:]
+        else:
+            self.recent_files.remove(path)
+            self.recent_files.insert(0, path)
+        self.create_menu()
+
+    def import_as_layer(self):
+        """Open an image file as a NEW layer on the current canvas
+        (instead of replacing the document)."""
+        if self.active_layer_locked():
+            self.status_label.configure(text="Layer is locked — unlock it to edit.")
+            return
+        path = filedialog.askopenfilename(
+            title="Import as Layer",
+            filetypes=[("Image Files", "*.png *.jpg *.jpeg *.bmp *.gif *.webp"),
+                       ("All Files", "*.*")])
+        if not path:
+            return
+        try:
+            with Image.open(path) as img:
+                opened = ImageOps.exif_transpose(img).convert("RGBA")
+        except Exception as error:
+            messagebox.showerror("Import Failed", f"Could not import this image.\n\n{error}")
+            return
+        layer_img = Image.new("RGBA", (self.workspace_width, self.workspace_height),
+                              (0, 0, 0, 0))
+        opened.thumbnail((self.workspace_width, self.workspace_height),
+                         RESAMPLE_LANCZOS)
+        layer_img.alpha_composite(opened, (
+            (self.workspace_width - opened.width) // 2,
+            (self.workspace_height - opened.height) // 2))
+        self.save_history(f"Import Layer: {os.path.basename(path)}")
+        self.layers.append(self.layer_dict(os.path.basename(path), layer_img))
+        self.active_layer = len(self.layers) - 1
+        self.push_recent_file(path)
+        self.composite_cache.clear()
+        self.refresh_layers()
+        self.rebuild_display()
+        self.update_status()
+
+    def trim_to_content(self):
+        """Crop the canvas to the bounding box of all visible content."""
+        bbox = None
+        for layer in self.layers:
+            if not layer["visible"]:
+                continue
+            bb = layer["image"].getchannel("A").getbbox()
+            if bb:
+                bbox = union_boxes(bbox, bb) if bbox else bb
+        if bbox is None:
+            messagebox.showinfo("Trim to Content", "There is nothing to trim to.")
+            return
+        x0, y0, x1, y1 = bbox
+        w, h = x1 - x0, y1 - y0
+        if w >= self.workspace_width and h >= self.workspace_height:
+            messagebox.showinfo("Trim to Content", "The canvas already fits the content.")
+            return
+        self.save_history("Trim to Content")
+        # crop every layer by the same bounding box (full-canvas layers
+        # included — the bbox came from their own content)
+        self.layers = [self.layer_dict(
+            l["name"], l["image"].crop((x0, y0, x1, y1)),
+            l["visible"], l.get("opacity", 255), l.get("mode", "Normal"))
+            for l in self.layers]
+        self.workspace_width, self.workspace_height = w, h
+        self.width_var.set(str(w))
+        self.height_var.set(str(h))
+        self.composite_cache.clear()
+        self.clear_selection()
+        self.refresh_layers()
+        self.fit_workspace()
+        self.update_status()
+
     def quick_save(self):
         if self.text_editing:
             self.commit_text()
@@ -5753,6 +6030,38 @@ class Paintira:
             self.save_image_to_path(self.file_path)
         else:
             self.save_image()
+
+    def confirm_discard(self):
+        """Guard before replacing the document (open / new / drop).
+
+        Returns True when it is safe to continue (changes saved or
+        user chose to discard). Shows the same English prompt as the
+        exit dialog: Save / Don't save / Cancel.
+        """
+        if self.text_editing:
+            self.commit_text()
+        if not self._dirty:
+            return True
+        answer = messagebox.askyesnocancel(
+            "Unsaved Changes",
+            f"Your changes to \"{os.path.basename(self.file_path) if self.file_path else 'Untitled'}\" "
+            "will be lost.\n\nSave before continuing?")
+        if answer is None:  # Cancel
+            return False
+        if answer:  # Save
+            if self.file_path:
+                self.save_image_to_path(self.file_path)
+            else:
+                path = filedialog.asksaveasfilename(
+                    title="Save As", defaultextension=".png",
+                    filetypes=[("PNG Image", "*.png"), ("JPEG Image", "*.jpg *.jpeg"),
+                               ("BMP Image", "*.bmp"), ("GIF Image", "*.gif")])
+                if not path:
+                    return False
+                self.save_image_to_path(path)
+            if self._dirty:  # save failed -> keep the document open
+                return False
+        return True
 
     def confirm_exit(self):
         """Ask before closing: Save / Don't save / Cancel (English).
@@ -5848,6 +6157,7 @@ class Paintira:
                 merged.save(path)
             self.file_path = path
             self._dirty = False
+            self.push_recent_file(path)
             self.update_status()
         except Exception as error:
             messagebox.showerror("Save Failed", f"Could not save image.\n\n{error}")
@@ -5875,8 +6185,6 @@ class Paintira:
         mode = self.layers[self.active_layer].get("mode", "Normal") if self.layers else "Normal"
         locked = "🔒" if self.active_layer_locked() else ""
         al = " [A]" if self.layers[self.active_layer].get("alpha_lock", False) else ""
-        selection_text = ("Selection: Active" if self.selection_mask is not None
-                          else "Selection: None")
         if self.zoom < 1.0 and self.fast_render_var.get():
             render = "BOX"
         elif self.zoom > 1.0 and self.smooth_upscale_var.get():
@@ -5885,6 +6193,8 @@ class Paintira:
             render = "NEAR"
         grid_text = "Grid: ON" if self.show_grid_var.get() else "Grid: OFF"
         edit_mark = " | TEXT EDITING" if self.text_editing else ""
+        selection_text = ("Selection: Active" if self.selection_mask is not None
+                          else "Selection: None")
         self.status_label.configure(text=(
             f"Tool: {self.current_tool}"
             f"   |   Layer: {locked}{al}{name} [{mode}] ({round(op * 100 / 255)}%)"
@@ -5898,7 +6208,7 @@ class Paintira:
         doc = os.path.basename(self.file_path) if self.file_path else "Untitled"
         star = "*" if self._dirty else ""
         try:
-            self.root.title(f"{star}{doc} — Paintira 0.9v")
+            self.root.title(f"{star}{doc} — Paintira 1.0")
         except tk.TclError:
             pass
         self.update_perf_info()
@@ -6077,15 +6387,15 @@ if __name__ == "__main__":
 
     app = Paintira(root)
 
-   
+  
     def _report_callback_exception(exc, val, tb):
         msg = "".join(traceback.format_exception(exc, val, tb))
         try:
-            app.status_label.configure(text=f"BŁĄD: {val}")
-            messagebox.showerror("Błąd rysowania", msg)
+            app.status_label.configure(text=f"ERROR: {val}")
+            messagebox.showerror("Drawing Error", msg)
         except Exception:
             print(msg)
 # Author: Ździsław Dupensztyc
-    
+
     root.report_callback_exception = _report_callback_exception
     root.mainloop()
