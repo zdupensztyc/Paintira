@@ -11,6 +11,8 @@ import math
 import inspect
 import random
 import re
+import time
+import traceback
 from functools import lru_cache
 from types import SimpleNamespace
 
@@ -130,6 +132,67 @@ def font_file_for(family, bold=False, italic=False):
             if t in by:
                 return os.path.join(d, by[t])
     return None
+
+class LazyLayerImage:
+    """Copy-on-write proxy for PIL images.
+
+    History snapshots keep referencing the same buffer until someone
+    actually mutates the image, replacing the old habit of duplicating
+    every layer (several MB each) after each brush stroke.
+
+    IMPORTANT: drawing must go through ``_detach()`` (see
+    ``Paintira.active_image``), never through ``ImageDraw.Draw(proxy)``
+    directly, because Draw would bypass the copy and mutate the shared
+    buffer.
+    """
+
+    __slots__ = ("_image", "_copied")
+
+    def __init__(self, image):
+        self._image = image
+        self._copied = False
+
+    def __getattr__(self, name):
+        return getattr(self._image, name)
+
+    def _detach(self):
+        if not self._copied:
+            self._image = self._image.copy()
+            self._copied = True
+        return self._image
+
+    def unwrap(self):
+        return self._image
+
+    def raw_eq(self, other):
+        return self._image is other
+
+    # -- mutation interception ---------------------------------------
+    def paste(self, *args, **kwargs):
+        self._detach().paste(*args, **kwargs)
+
+    def putalpha(self, *args, **kwargs):
+        self._detach().putalpha(*args, **kwargs)
+
+    def alpha_composite(self, *args, **kwargs):
+        self._detach().alpha_composite(*args, **kwargs)
+
+    def resize(self, *args, **kwargs):
+        out = self._image.resize(*args, **kwargs)
+        self._image = out
+        self._copied = True
+        return out
+
+    def point(self, *args, **kwargs):
+        out = self._image.point(*args, **kwargs)
+        self._image = out
+        self._copied = True
+        return out
+
+    def convert(self, *args, **kwargs):
+        # read-only conversion: returns a fresh PIL image, no COW needed
+        return self._image.convert(*args, **kwargs)
+
 
 def union_boxes(a, b):
     if a is None:
@@ -254,7 +317,7 @@ def make_color_wheel_image(size=WHEEL_SIZE):
 class Paintira:
     def __init__(self, root):
         self.root = root
-        self.root.title("Paintira 0.7v")
+        self.root.title("Untitled — Paintira 0.8v")
         self.root.geometry("1600x1000")
         self.root.minsize(1200, 800)
         self.root.configure(bg=BG)
@@ -263,6 +326,7 @@ class Paintira:
         self.workspace_height = 700
         self.zoom = 1.0
         self.file_path = None
+        self._dirty = False
 
         self.current_color = "#202020"
         self.secondary_color = "#FFFFFF"
@@ -283,6 +347,12 @@ class Paintira:
         self.history_labels = ["New Image"]
         self.redo_labels = []
         self.max_history = 20
+        self._history_bytes = 0
+        self._history_rev = 0
+        self._history_mb_rev = -1
+        self._fps = 0.0
+        self._fps_ticks = 0
+        self._fps_window_start = time.monotonic()
 
         self.start_x = None
         self.start_y = None
@@ -332,6 +402,8 @@ class Paintira:
         self.display_size = (1, 1)
         self.wheel_photo = None
         self.tooltip_window = None
+        self._tooltip_timer = None
+        self._tooltip_pending_text = ""
         self.layer_thumbnails = []
         self.thumb_cache = {}
         self.composite_cache = {}
@@ -355,6 +427,11 @@ class Paintira:
         self._opacity_before = None
         self.max_display_pixels = 8_000_000
         self.display_tile_size = 384
+        self._tile_ids = []
+        # canvas item id -> PhotoImage; keeps every image a canvas item
+        # displays alive (GC of a referenced photo blanks the tile)
+        self._tile_photos = {}
+        self._tiled_display = False
 
         self.recent_colors = []
         self.recent_swatches = []
@@ -482,7 +559,6 @@ class Paintira:
                 "opacity": max(0, min(255, int(opacity))),
                 "mode": mode if mode in BLEND_MODES else "Normal",
                 "locked": False, "alpha_lock": False}
-
     def make_layer(self, name, opaque=False):
         if opaque:
             try:
@@ -498,8 +574,28 @@ class Paintira:
         )
 
     def cow_all(self):
+        # Copy-on-write, history-aware: replace live layer buffers that
+        # are still referenced by undo/redo states with fresh copies so
+        # in-place edits cannot corrupt history. Buffers owned solely
+        # by the canvas are left alone (no copy = no stutter).
+        shared = self._history_shared_ids()
+        if not shared:
+            return
         for layer in self.layers:
-            layer["image"] = layer["image"].copy()
+            if id(layer["image"]) in shared:
+                layer["image"] = layer["image"].copy()
+
+    def _history_shared_ids(self):
+        ids = set()
+        for state in self.undo_stack + self.redo_stack:
+            for l in state["layers"]:
+                image = l["image"]
+                ids.add(id(image.unwrap() if isinstance(image, LazyLayerImage)
+                           else image))
+        return ids
+
+    def _refresh_history_ids(self):
+        self._history_ids = self._history_shared_ids()
 
     def active_layer_locked(self):
         return bool(self.layers[self.active_layer].get("locked", False))
@@ -591,26 +687,47 @@ class Paintira:
         return body
 
     def create_tooltip(self, widget, text):
-        def on_enter(event):
+        # One shared toplevel + show-delay: the old per-widget
+        # create/destroy on every <Enter> flickered and cost Tk calls
+        # on every hover during painting.
+        def schedule(event):
+            self._tooltip_pending_text = text
             if self.tooltip_window:
-                self.tooltip_window.destroy()
-                self.tooltip_window = None
+                self._hide_tooltip()
+            if self._tooltip_timer is None:
+                self._tooltip_timer = self.root.after(450, _show)
+
+        def _show():
+            self._tooltip_timer = None
+            txt = self._tooltip_pending_text
+            if not txt:
+                return
             x = widget.winfo_rootx() + 24
             y = widget.winfo_rooty() + widget.winfo_height() + 5
+            if self.tooltip_window:
+                self._hide_tooltip()
             tw = tk.Toplevel(widget)
             tw.wm_overrideredirect(True)
             tw.wm_geometry(f"+{x}+{y}")
-            tk.Label(tw, text=text, background="#ffffe0", relief="solid",
+            tk.Label(tw, text=txt, background="#ffffe0", relief="solid",
                      borderwidth=1, font=("Segoe UI", 9), fg="#000000").pack()
             self.tooltip_window = tw
 
-        def on_leave(event):
+        def _hide_tooltip():
+            if self._tooltip_timer is not None:
+                try:
+                    self.root.after_cancel(self._tooltip_timer)
+                except (ValueError, tk.TclError):
+                    pass
+                self._tooltip_timer = None
+            self._tooltip_pending_text = ""
             if self.tooltip_window:
                 self.tooltip_window.destroy()
                 self.tooltip_window = None
 
-        widget.bind("<Enter>", on_enter)
-        widget.bind("<Leave>", on_leave)
+        widget.bind("<Enter>", schedule)
+        widget.bind("<Leave>", lambda e: _hide_tooltip())
+        widget.bind("<Button-1>", lambda e: _hide_tooltip(), add="+")
 
     def make_check(self, parent, text, var, command=None):
         return tk.Checkbutton(
@@ -857,7 +974,7 @@ class Paintira:
         self.flat_button(bar, "⇋", lambda: self.flip_active_layer("H"),
                          width=3, tip="Flip horizontal").pack(side="left", padx=1)
 
-        tk.Label(bar, text="◆ Paintira 0.7v", bg=BAR, fg=ACCENT,
+        tk.Label(bar, text="◆ Paintira 0.8v", bg=BAR, fg=ACCENT,
                  font=("Segoe UI", 10, "bold")).pack(side="right", padx=14)
 
     def show_tool_menu(self, event=None):
@@ -1832,14 +1949,18 @@ class Paintira:
         return result
 
     def composite_scaled(self, size):
+        # Composite at native resolution first, then scale the merged
+        # result once. Upscaling every layer to display size (the old
+        # approach) multiplied the per-layer cost by zoom^2 and made
+        # every zoom/pan stutter on large canvases.
         res = self.resample_for_zoom()
-        result = Image.new("RGBA", size, (0, 0, 0, 0))
-        for layer in self.layers:
-            if layer["visible"]:
-                self._compose_layer_over(result, self.layer_for_composite(layer, size, res),
-                                         int(layer.get("opacity", 255)),
-                                         layer.get("mode", "Normal"))
+        result = self.composite_image()
+        if result.size != size:
+            result = result.resize(size, res)
         return result
+
+    def _dirty_full(self):
+        return (0, 0, self.workspace_width, self.workspace_height)
 
     def checker_phase_bytes(self, ox, oy):
         key = (ox % CHECKER_PERIOD, oy % CHECKER_PERIOD)
@@ -1899,12 +2020,26 @@ class Paintira:
 
         self.display_rgb = checker
         self.display_size = scaled_size
-        self.tk_image = ImageTk.PhotoImage(checker)
-        self._photo_paste_obj = None
-        self._photo_paste_mode = None
-        self._photo_paste_kw = None
+        self._tiled_display = self.get_photo_paste_mode() == "rebuild"
+        if self._tiled_display:
+            # PhotoImage.paste cannot patch regions here: render as tiles
+            self.tk_image = None
+            self._build_tile_display()
+        else:
+            # Building one giant PhotoImage in a single Tk call freezes
+            # the UI for very large canvases; feed it in slices so the
+            # event loop can breathe between them.
+            slice_px = 512
+            self.tk_image = ImageTk.PhotoImage(checker)
+            if checker.size[1] > slice_px:
+                self._feed_photo_incrementally(checker, slice_px)
+            self._photo_paste_obj = None
+            self._photo_paste_mode = None
+            self._photo_paste_kw = None
 
-        if self.image_item is None:
+        if self._tiled_display:
+            self.canvas.configure(scrollregion=(0, 0, scaled_size[0], scaled_size[1]))
+        elif self.image_item is None:
             self.image_item = self.canvas.create_image(0, 0, anchor="nw", image=self.tk_image)
         else:
             self.canvas.itemconfigure(self.image_item, image=self.tk_image)
@@ -1913,6 +2048,41 @@ class Paintira:
         self.redraw_selection_overlay()
         self.raise_overlays()
         self.draw_rulers()
+
+    def _feed_photo_incrementally(self, image, slice_px):
+        """Push the photo to Tk in horizontal slices with idle breaks.
+
+        PhotoImage.paste copies synchronously; one 16 MP call was enough
+        to freeze the UI for hundreds of milliseconds. Slicing with
+        after_idle keeps the loop responsive while it uploads.
+        """
+        mode = self.get_photo_paste_mode()
+        if mode == "rebuild":
+            return
+        width, height = image.size
+        state = {"y": 0}
+
+        def step():
+            y = state["y"]
+            if y >= height:
+                return
+            y2 = min(height, y + slice_px)
+            band = image.crop((0, y, width, y2))
+            box = (0, y, width, y2)
+            try:
+                if mode == "keyword":
+                    try:
+                        self.tk_image.paste(band, **{self._photo_paste_kw: box})
+                    except TypeError:
+                        self.tk_image.paste(band, **{self._photo_paste_kw: (0, y)})
+                elif mode == "pos":
+                    self.tk_image.paste(band, box)
+            except Exception:
+                return
+            state["y"] = y2
+            self.root.after_idle(step)
+
+        self.root.after_idle(step)
 
     display_image = rebuild_display
 
@@ -1997,43 +2167,142 @@ class Paintira:
         except Exception:
             self.rebuild_display()
 
+    # ---- tiled display fallback --------------------------------------
+    # Environments whose PhotoImage.paste() only accepts a full image
+    # (Pillow >= 9.1 without coords) would rebuild the whole canvas on
+    # every brush dab. Rendering the display as a grid of tile photos
+    # lets us swap only the tiles that intersect the dirty box.
+
+    def _tile_layout(self):
+        w, h = self.display_size
+        cols = max(1, (w + self.display_tile_size - 1) // self.display_tile_size)
+        rows = max(1, (h + self.display_tile_size - 1) // self.display_tile_size)
+        return cols, rows
+
+    def _build_tile_display(self):
+        """Replace the single image item with per-tile image items."""
+        cols, rows = self._tile_layout()
+        self.canvas.delete("display_tile")
+        if self.image_item is not None:
+            self.canvas.delete(self.image_item)
+            self.image_item = None
+        # drop the old photo references only AFTER the canvas items that
+        # used them are gone, otherwise GC destroys Tk images still in use
+        self._tile_photos = {}
+        self._tile_ids = [[None] * rows for _ in range(cols)]
+        for tx in range(cols):
+            for ty in range(rows):
+                x0 = tx * self.display_tile_size
+                y0 = ty * self.display_tile_size
+                x1 = min(self.display_size[0], x0 + self.display_tile_size)
+                y1 = min(self.display_size[1], y0 + self.display_tile_size)
+                tile_img = self.display_rgb.crop((x0, y0, x1, y1))
+                photo = ImageTk.PhotoImage(tile_img)
+                item = self.canvas.create_image(
+                    x0, y0, anchor="nw", image=photo, tags=("display_tile",))
+                self._tile_ids[tx][ty] = item
+                # one reference per live tile keeps the Tk image alive;
+                # the previous photo is released only after itemconfigure
+                # has already pointed the item at the new one
+                self._tile_photos[item] = photo
+
+    def _update_tiles_in_box(self, sx0, sy0, sx1, sy1):
+        """Swap only tiles intersecting the dirty screen box."""
+        ts = self.display_tile_size
+        cols, rows = self._tile_layout()
+        tx0 = max(0, sx0 // ts)
+        tx1 = min(cols - 1, (sx1 - 1) // ts)
+        ty0 = max(0, sy0 // ts)
+        ty1 = min(rows - 1, (sy1 - 1) // ts)
+        if tx1 < tx0 or ty1 < ty0:
+            return False
+        touched = 0
+        for tx in range(tx0, tx1 + 1):
+            for ty in range(ty0, ty1 + 1):
+                x0, y0 = tx * ts, ty * ts
+                x1 = min(self.display_size[0], x0 + ts)
+                y1 = min(self.display_size[1], y0 + ts)
+                if x1 <= sx0 or y1 <= sy0 or x0 >= sx1 or y0 >= sy1:
+                    continue
+                tile_img = self.display_rgb.crop((x0, y0, x1, y1))
+                photo = ImageTk.PhotoImage(tile_img)
+                item = self._tile_ids[tx][ty]
+                if item is None:
+                    item = self.canvas.create_image(
+                        x0, y0, anchor="nw", image=photo, tags=("display_tile",))
+                    self._tile_ids[tx][ty] = item
+                else:
+                    self.canvas.itemconfigure(item, image=photo)
+                # replace the reference for this tile: the old photo is
+                # released only now that the item no longer displays it
+                # (a plain list + trim let GC destroy images still shown,
+                # which punched blank holes into the canvas)
+                self._tile_photos[item] = photo
+                touched += 1
+        return touched > 0
+
     def update_display_region(self, box, raise_overlay=True):
-        if self.display_rgb is None or self.tk_image is None:
+        try:
+            if self.display_rgb is None or (self.tk_image is None
+                                            and not self._tiled_display):
+                self.rebuild_display()
+                return
+            x0, y0, x1, y1 = box
+            x0, y0 = max(0, int(x0)), max(0, int(y0))
+            x1 = min(self.workspace_width, int(x1))
+            y1 = min(self.workspace_height, int(y1))
+            if x1 <= x0 or y1 <= y0:
+                return
+            sx0, sy0 = int(x0 * self.zoom), int(y0 * self.zoom)
+            sx1 = min(self.display_size[0], int(x1 * self.zoom))
+            sy1 = min(self.display_size[1], int(y1 * self.zoom))
+            if sx1 <= sx0 or sy1 <= sy0:
+                return
+            # oversized patch: cheaper to re-render the whole display than
+            # to resample a near-full-canvas crop. In tile mode the swap
+            # touches only the intersecting tiles, so it stays cheap even
+            # for full-canvas dirty boxes.
+            total = self.workspace_width * self.workspace_height
+            if not self._tiled_display and total > 0 \
+                    and (x1 - x0) * (y1 - y0) > total * 0.88:
+                self.rebuild_display()
+                return
+
+            target_size = (sx1 - sx0, sy1 - sy0)
+            patch = Image.new("RGBA", target_size, (0, 0, 0, 0))
+            resample = self.resample_for_zoom()
+            source_box = (x0, y0, x1, y1)
+            for layer in self.layers:
+                if not layer["visible"]:
+                    continue
+                raw = layer["image"]
+                if raw.size == target_size and source_box == (0, 0, self.workspace_width, self.workspace_height):
+                    scaled_crop = raw
+                else:
+                    # Crop at native resolution, THEN scale the crop to the
+                    # display patch size. resize(..., box=...) would resample
+                    # the source region to a size that does not match the
+                    # zoom factor and produced blank patches.
+                    scaled_crop = raw.crop(source_box).resize(target_size, resample)
+                self._compose_layer_over(patch, scaled_crop,
+                                         int(layer.get("opacity", 255)),
+                                         layer.get("mode", "Normal"))
+
+            checker = self.make_checker(target_size, (sx0, sy0))
+            checker.paste(patch.convert("RGB"), mask=patch.getchannel("A"))
+            self.display_rgb.paste(checker, (sx0, sy0))
+            if self._tiled_display:
+                # tile mode: swap only the tiles that actually changed
+                if not self._update_tiles_in_box(sx0, sy0, sx1, sy1):
+                    return
+            else:
+                self.paste_tk_image(checker, (sx0, sy0, sx1, sy1))
+            self._note_display_refresh()
+            if raise_overlay:
+                self.raise_overlays()
+        except Exception:
+            # fallback: pełny przebud zamiast „cichej śmierci” rysowania
             self.rebuild_display()
-            return
-        x0, y0, x1, y1 = box
-        x0, y0 = max(0, int(x0)), max(0, int(y0))
-        x1 = min(self.workspace_width, int(x1))
-        y1 = min(self.workspace_height, int(y1))
-        if x1 <= x0 or y1 <= y0:
-            return
-        sx0, sy0 = int(x0 * self.zoom), int(y0 * self.zoom)
-        sx1 = min(self.display_size[0], int(x1 * self.zoom))
-        sy1 = min(self.display_size[1], int(y1 * self.zoom))
-        if sx1 <= sx0 or sy1 <= sy0:
-            return
-
-        target_size = (sx1 - sx0, sy1 - sy0)
-        patch = Image.new("RGBA", target_size, (0, 0, 0, 0))
-        resample = self.resample_for_zoom()
-        source_box = (x0, y0, x1, y1)
-        for layer in self.layers:
-            if not layer["visible"]:
-                continue
-            raw = layer["image"]
-            scaled_crop = raw if raw.size == target_size and source_box == (0, 0, self.workspace_width, self.workspace_height) else raw.resize(
-                target_size, resample, box=source_box
-            )
-            self._compose_layer_over(patch, scaled_crop,
-                                     int(layer.get("opacity", 255)),
-                                     layer.get("mode", "Normal"))
-
-        checker = self.make_checker(target_size, (sx0, sy0))
-        checker.paste(patch.convert("RGB"), mask=patch.getchannel("A"))
-        self.display_rgb.paste(checker, (sx0, sy0))
-        self.paste_tk_image(checker, (sx0, sy0, sx1, sy1))
-        if raise_overlay:
-            self.raise_overlays()
 
     def queue_display_update(self, box):
         if not box:
@@ -2059,7 +2328,7 @@ class Paintira:
         w = box[2] - box[0]
         h = box[3] - box[1]
         total = self.workspace_width * self.workspace_height
-        if total > 0 and w * h > total * 0.88:
+        if not self._tiled_display and total > 0 and w * h > total * 0.88:
             self.rebuild_display()
             return
         self.update_display_region(box, raise_overlay=True)
@@ -2301,8 +2570,26 @@ class Paintira:
             f"Budget: {self.max_display_pixels / 1_000_000:.0f} MP | "
             f"Now: {current_mp:.1f} MP | "
             f"Zoom cap: {self.zoom_cap():.2f}x | "
-            f"History: {self.max_history}"
+            f"History: {self.max_history}\n"
+            f"Refresh: {self._fps:.0f} upd/s | "
+            f"Undo RAM: {self._history_mb():.1f} MB"
         )
+
+    def _note_display_refresh(self):
+        """Counts display patches pushed per second (refresh meter)."""
+        now = time.monotonic()
+        self._fps_ticks += 1
+        elapsed = now - self._fps_window_start
+        if elapsed >= 1.0:
+            self._fps = self._fps_ticks / elapsed
+            self._fps_ticks = 0
+            self._fps_window_start = now
+
+    def _history_mb(self):
+        if self._history_rev != self._history_mb_rev:
+            self._history_bytes = self._measure_history_bytes()
+            self._history_mb_rev = self._history_rev
+        return self._history_bytes / (1024 * 1024)
 
     def get_brush_mask(self, size, hardness, shape):
         key = (size, int(hardness), shape)
@@ -2475,7 +2762,12 @@ class Paintira:
                 if bounds is None:
                     continue
                 cl, ct, cr, cb, _l, _t = bounds
-                box = (cl, ct, cr, cb)
+                # PIL draws rectangle/ellipse inclusive of the end
+                # coordinates, so the box must stop one pixel short to
+                # cover exactly the size stamped — otherwise every dab
+                # leaves a 1-px ghost row/column outside the dirty box
+                # and the canvas slowly fills with stale crumbs.
+                box = (cl, ct, cr - 1, cb - 1)
                 if ctx["shape"] == "Square":
                     draw.rectangle(box, fill=fill)
                 elif ctx["shape"] == "Diamond":
@@ -2543,15 +2835,20 @@ class Paintira:
         r, g, b, alpha = ctx["color"]
         fill = (r, g, b, alpha)
         size = ctx["size"]
-        half = size / 2.0
         dirty = None
         mode = ctx["symmetry"]
         starts = list(self.symmetry_points(x0, y0, mode))
         ends = list(self.symmetry_points(x1, y1, mode))
         for (sx, sy), (ex, ey) in zip(starts, ends):
             draw.line([(sx, sy), (ex, ey)], fill=fill, width=size)
-            draw.ellipse((ex - half, ey - half, ex + half, ey + half), fill=fill)
-            draw.ellipse((sx - half, sy - half, sx + half, sy + half), fill=fill)
+            # rounded joints: same inclusive-endpoint fix as the brush
+            # stamp so hard and soft brushes render the same width
+            for jx, jy in ((sx, sy), (ex, ey)):
+                bounds = self.stamp_bounds(jx, jy, size)
+                if bounds is None:
+                    continue
+                cl, ct, cr, cb, _l, _t = bounds
+                draw.ellipse((cl, ct, cr - 1, cb - 1), fill=fill)
             dirty = union_boxes(dirty, (
                 min(sx, ex) - size, min(sy, ey) - size,
                 max(sx, ex) + size + 1, max(sy, ey) + size + 1))
@@ -2717,25 +3014,30 @@ class Paintira:
         smoothing = max(0, min(100, int(self.smooth_var.get()))) / 100.0
         dirty = None
 
-        for raw_x, raw_y in samples:
-            if smoothing > 0 and self.smooth_x is not None:
-                k = 1.0 - 0.85 * smoothing
-                x = int(round(self.smooth_x + (raw_x - self.smooth_x) * k))
-                y = int(round(self.smooth_y + (raw_y - self.smooth_y) * k))
-            else:
-                x, y = raw_x, raw_y
-            self.smooth_x, self.smooth_y = x, y
+        try:
+            for raw_x, raw_y in samples:
+                if smoothing > 0 and self.smooth_x is not None:
+                    k = 1.0 - 0.85 * smoothing
+                    x = int(round(self.smooth_x + (raw_x - self.smooth_x) * k))
+                    y = int(round(self.smooth_y + (raw_y - self.smooth_y) * k))
+                else:
+                    x, y = raw_x, raw_y
+                self.smooth_x, self.smooth_y = x, y
 
-            if x == self.last_x and y == self.last_y:
-                continue
-            if self._fast_line:
-                segment_dirty = self.fast_stroke_segment(self.last_x, self.last_y, x, y)
-            else:
-                segment_dirty = self.stroke_segment(
-                    self.last_x, self.last_y, x, y, ctx, include_start=False
-                )
-            dirty = union_boxes(dirty, segment_dirty)
-            self.last_x, self.last_y = x, y
+                if x == self.last_x and y == self.last_y:
+                    continue
+                if self._fast_line:
+                    segment_dirty = self.fast_stroke_segment(self.last_x, self.last_y, x, y)
+                else:
+                    segment_dirty = self.stroke_segment(
+                        self.last_x, self.last_y, x, y, ctx, include_start=False
+                    )
+                dirty = union_boxes(dirty, segment_dirty)
+                self.last_x, self.last_y = x, y
+        except Exception:
+            # błąd w trakcie pociągnięcia: cofnij stan i wyjdź czysto
+            self.abort_stroke()
+            return
 
         if dirty:
             self.queue_display_update(dirty)
@@ -3075,7 +3377,7 @@ class Paintira:
         ascent, descent = font.getmetrics()
         lh = ascent + descent + 2
         self.save_history("Add Text")
-        layer = self.active_image()
+        layer = self.detach_active()
         draw = ImageDraw.Draw(layer)
         if not self.text_transparent_var.get():
             try:
@@ -3120,7 +3422,18 @@ class Paintira:
         self.update_status()
 
     def active_image(self):
-        return self.layers[self.active_layer]["image"]
+        layer = self.layers[self.active_layer]
+        image = layer["image"]
+        if isinstance(image, LazyLayerImage):
+            # drawing mutates in place: detach from shared history first
+            layer["image"] = image.unwrap()
+        return layer["image"]
+
+    def detach_active(self):
+        """Prywatna kopia bufora aktywnej warstwy — mutacje nie niszczą historii."""
+        img = self.active_image().copy()
+        self.layers[self.active_layer]["image"] = img
+        return img
 
     def start_paint(self, event):
         self.flush_display_now()
@@ -3215,12 +3528,13 @@ class Paintira:
             self.save_history("Fill Bucket")
             try:
                 if self.layers[self.active_layer].get("alpha_lock", False):
-                    layer_img = self.active_image()
+                    layer_img = self.detach_active()
                     region = layer_img.getchannel("A").point(lambda p: 255 if p > 0 else 0)
                     color = self.get_draw_color(button=button)
                     fill_img = Image.new("RGBA", layer_img.size, color)
                     layer_img.paste(fill_img, (0, 0), region)
                 else:
+                    self.detach_active()
                     ImageDraw.floodfill(self.active_image(), (x, y),
                                         self.get_draw_color(button=button),
                                         thresh=self.tolerance_var.get())
@@ -3299,17 +3613,22 @@ class Paintira:
         coords = []
         for px, py in pts:
             coords.extend((px * self.zoom, py * self.zoom))
-        if self.current_tool == "Polygon" and len(pts) >= 2:
+        if len(coords) >= 4:
             self.canvas.create_line(*coords, fill="#ffffff", width=1,
                                     dash=(3, 3), tags=("multiclick_preview",))
-            if len(pts) >= 3:
+            if self.current_tool == "Polygon" and len(pts) >= 3:
                 self.canvas.create_line(coords[-2], coords[-1],
                                         coords[0], coords[1],
                                         fill="#ffffff", width=1, dash=(3, 3),
                                         tags=("multiclick_preview",))
         else:
-            self.canvas.create_line(*coords, fill="#ffffff", width=1,
-                                    dash=(3, 3), tags=("multiclick_preview",))
+            # single clicked point: a line needs 4+ coordinates, so mark
+            # the first vertex with a small dot instead (crashed with
+            # TclError "wrong # coordinates" before)
+            x, y = coords
+            self.canvas.create_oval(x - 2, y - 2, x + 2, y + 2,
+                                    outline="#ffffff", width=1,
+                                    tags=("multiclick_preview",))
         self.raise_overlays()
 
     def _mc_finish(self, description):
@@ -3347,7 +3666,10 @@ class Paintira:
         if self.fill_var.get() == "Filled":
             draw.polygon(ipoly, fill=color)
         else:
-            draw.polygon(ipoly, outline=color, width=self.brush_size)
+            try:
+                draw.polygon(ipoly, outline=color, width=self.brush_size)
+            except TypeError:
+                draw.polygon(ipoly, outline=color)
         xs = [p[0] for p in pts]
         ys = [p[1] for p in pts]
         box = (max(0, min(xs) - self.brush_size),
@@ -3545,7 +3867,10 @@ class Paintira:
                     if filled:
                         draw.polygon(pts, fill=color)
                     else:
-                        draw.polygon(pts, outline=color, width=self.brush_size)
+                        try:
+                            draw.polygon(pts, outline=color, width=self.brush_size)
+                        except TypeError:
+                            draw.polygon(pts, outline=color)
                 elif self.current_tool == "Heart":
                     cx = (sx + ex) / 2
                     cy = (sy + ey) / 2
@@ -3555,7 +3880,10 @@ class Paintira:
                     if filled:
                         draw.polygon(pts, fill=color)
                     else:
-                        draw.polygon(pts, outline=color, width=self.brush_size)
+                        try:
+                            draw.polygon(pts, outline=color, width=self.brush_size)
+                        except TypeError:
+                            draw.polygon(pts, outline=color)
                 elif self.current_tool == "Arrow":
                     draw.line((sx, sy, ex, ey), fill=color, width=self.brush_size)
                     head = [(int(px), int(py)) for px, py in
@@ -3642,9 +3970,9 @@ class Paintira:
             grad = grad.resize(size, RESAMPLE_BILINEAR)
             colored = ImageOps.colorize(grad, black=self.secondary_color,
                                         white=self.current_color).convert("RGBA")
-            layer = self.active_image()
+            layer = self.detach_active()
             mask = self.selection_mask if self.selection_mask is not None else None
-            if layer.get("alpha_lock", False):
+            if self.layers[self.active_layer].get("alpha_lock", False):
                 al = layer.getchannel("A")
                 colored.putalpha(ImageChops.multiply(colored.getchannel("A"), al))
             layer.paste(colored, (0, 0), mask)
@@ -3834,8 +4162,8 @@ class Paintira:
         r, g, b, a = self.get_draw_color()
         stamp = Image.new("RGBA", (self.workspace_width, self.workspace_height), (r, g, b, 0))
         stamp.putalpha(border.point(lambda p, al=a: p * al // 255))
-        layer = self.active_image()
-        if layer.get("alpha_lock", False):
+        layer = self.detach_active()
+        if self.layers[self.active_layer].get("alpha_lock", False):
             stamp.putalpha(ImageChops.multiply(stamp.getchannel("A"), layer.getchannel("A")))
         layer.alpha_composite(stamp)
         box = border.getbbox()
@@ -3865,7 +4193,7 @@ class Paintira:
             self.status_label.configure(text="Warstwa zablokowana — odblokuj, aby edytować.")
             return
         box = self.selection_box
-        img = self.active_image()
+        img = self.detach_active()
         m = self.selection_mask
         crop = img.crop(box)
         omcrop = m.crop(box)
@@ -3928,7 +4256,7 @@ class Paintira:
             return
         self.save_history("Cut")
         box = self.clipboard["box"]
-        layer = self.active_image()
+        layer = self.detach_active()
         if self.selection_mask is not None:
             mask = self.selection_mask.crop(box)
             inverse = ImageChops.subtract(Image.new("L", mask.size, 255), mask)
@@ -3982,7 +4310,8 @@ class Paintira:
             self.refresh_layers()
         else:
             self.save_history("Paste")
-            dirty = self.composite_at(self.active_image(), source, dest)
+            layer = self.detach_active()
+            dirty = self.composite_at(layer, source, dest)
             if dirty:
                 self.update_display_region(dirty)
             self.update_layer_thumbnail()
@@ -4000,7 +4329,7 @@ class Paintira:
         box = self.selection_box
         mask = self.selection_mask.crop(box)
         inverse = ImageChops.subtract(Image.new("L", mask.size, 255), mask)
-        layer = self.active_image()
+        layer = self.detach_active()
         crop = layer.crop(box)
         crop.putalpha(ImageChops.multiply(crop.getchannel("A"), inverse))
         layer.paste(crop, box)
@@ -4092,7 +4421,9 @@ class Paintira:
         return {
             "layers": [
                 {"name": l["name"],
-                 "image": l["image"] if light else l["image"].copy(),
+                 # Snapshots alias the live buffers (LazyLayerImage) so
+                 # undo history costs no memory until an edit detaches.
+                 "image": l["image"] if light else LazyLayerImage(l["image"]),
                  "visible": l["visible"],
                  "opacity": l.get("opacity", 255),
                  "mode": l.get("mode", "Normal"),
@@ -4106,6 +4437,7 @@ class Paintira:
         }
 
     def push_state(self, state, description):
+        self._dirty = True
         self.undo_stack.append(state)
         self.history_labels.append(description)
         while len(self.undo_stack) > self.max_history:
@@ -4115,6 +4447,26 @@ class Paintira:
         self.redo_stack.clear()
         self.redo_labels.clear()
         self.refresh_history()
+        self._history_rev += 1  # invalidate lazy MB counter
+
+    def _measure_history_bytes(self):
+        """Unique buffers actually held by undo/redo snapshots.
+
+        With lazy copy-on-write most snapshots alias live layer buffers,
+        so the real footprint is far below layers x states.
+        """
+        seen = set()
+        total = 0
+        for state in self.undo_stack + self.redo_stack:
+            for l in state["layers"]:
+                image = l["image"]
+                raw = image.unwrap() if isinstance(image, LazyLayerImage) else image
+                key = id(raw)
+                if key in seen:
+                    continue
+                seen.add(key)
+                total += raw.width * raw.height * 4
+        return total
 
     def save_history(self, description="Action", detach=True):
         if self.text_editing and not self._committing_text:
@@ -4135,7 +4487,8 @@ class Paintira:
 
     def restore_state(self, state):
         self.layers = [
-            {"name": l["name"], "image": l["image"].copy(),
+            {"name": l["name"], "image": (l["image"].unwrap()
+             if isinstance(l["image"], LazyLayerImage) else l["image"]).copy(),
              "visible": l["visible"], "opacity": l.get("opacity", 255),
              "mode": l.get("mode", "Normal"),
              "locked": l.get("locked", False),
@@ -4216,29 +4569,32 @@ class Paintira:
         hit = self.thumb_cache.get(key)
         if hit is not None:
             return hit[1]
-        w, h = image.size
-        factor = max(1, min(w // 64, h // 64, 8))
-        if factor > 1:
-            try:
-                small = image.reduce(factor)
-            except Exception:
-                small = image.resize((max(1, w // factor), max(1, h // factor)), RESAMPLE_BOX)
-        else:
-            small = image
-        thumb = small.copy()
+        thumb = image.copy()
         thumb.thumbnail((28, 28), RESAMPLE_BOX)
-        checker = Image.new("RGBA", (32, 32), (255, 255, 255, 255))
-        d = ImageDraw.Draw(checker)
-        for ty in range(0, 32, 8):
-            for tx in range(0, 32, 8):
-                if (tx // 8 + ty // 8) % 2 == 0:
-                    d.rectangle((tx, ty, tx + 7, ty + 7), fill=(220, 220, 220, 255))
+        checker = self._thumb_checker()
         checker.paste(thumb, ((32 - thumb.width) // 2, (32 - thumb.height) // 2), thumb)
         photo = ImageTk.PhotoImage(checker)
+        # keep every photo handed to a Tk widget referenced forever —
+        # clearing the cache could GC an image a layer row still displays
+        self.layer_thumbnails.append(photo)
         if len(self.thumb_cache) > 80:
             self.thumb_cache.clear()
         self.thumb_cache[key] = (image, photo)
         return photo
+
+    _THUMB_CHECKER = None
+
+    def _thumb_checker(self):
+        cls = type(self)
+        if cls._THUMB_CHECKER is None:
+            base = Image.new("RGBA", (32, 32), (255, 255, 255, 255))
+            d = ImageDraw.Draw(base)
+            for ty in range(0, 32, 8):
+                for tx in range(0, 32, 8):
+                    if (tx // 8 + ty // 8) % 2 == 0:
+                        d.rectangle((tx, ty, tx + 7, ty + 7), fill=(220, 220, 220, 255))
+            cls._THUMB_CHECKER = base
+        return cls._THUMB_CHECKER.copy()
 
     def update_layer_thumbnail(self, index=None):
         if index is None:
@@ -4415,7 +4771,9 @@ class Paintira:
         self.update_layer_highlight()
         self.update_status()
 
-    def toggle_alpha_lock(self, index):
+    def toggle_alpha_lock(self, index=None):
+        if index is None:
+            index = self.active_layer
         if not (0 <= index < len(self.layers)):
             return
         self.layers[index]["alpha_lock"] = not self.layers[index].get("alpha_lock", False)
@@ -5064,7 +5422,7 @@ class Paintira:
                                      white=self.current_color)
             new_image = with_alpha(glow)
         elif effect == "Dream Glow":
-            blurred = image.filter(ImageFilter.GaussianBlur(6))
+            blurred = image.filter(ImageFilter.GaussianBlur(6)).convert("RGB")
             new_image = with_alpha(ImageChops.screen(rgb, blurred))
 
         if new_image is None:
@@ -5287,6 +5645,7 @@ class Paintira:
                            self.layer_dict(os.path.basename(path), opened, True, 255)]
             self.active_layer = 1
             self.file_path = path
+            self._dirty = False
             self.composite_cache.clear()
             self.clear_selection()
             self.refresh_layers()
@@ -5329,6 +5688,7 @@ class Paintira:
             else:
                 merged.save(path)
             self.file_path = path
+            self._dirty = False
             self.update_status()
         except Exception as error:
             messagebox.showerror("Save Failed", f"Could not save image.\n\n{error}")
@@ -5375,6 +5735,13 @@ class Paintira:
             f"   |   {self.zoom_var.get()} / {render}"
             f"{edit_mark}"
         ))
+        # window title: document name + dirty marker (unsaved changes)
+        doc = os.path.basename(self.file_path) if self.file_path else "Untitled"
+        star = "*" if self._dirty else ""
+        try:
+            self.root.title(f"{star}{doc} — Paintira 0.8v")
+        except tk.TclError:
+            pass
         self.update_perf_info()
 
     def typing_focus(self):
@@ -5437,6 +5804,8 @@ class Paintira:
         r.bind("<Right>", lambda e: self.nudge_move(e, 1, 0))
         r.bind("<Up>", lambda e: self.nudge_move(e, 0, -1))
         r.bind("<Down>", lambda e: self.nudge_move(e, 0, 1))
+        # X = swap primary/secondary colors (like classic paint apps)
+        r.bind("<x>", lambda e: self._run_shortcut(self.swap_colors))
 
         for key, tool in TOOL_HOTKEYS.items():
             r.bind(f"<Key-{key}>", lambda e, t=tool: self.tool_hotkey(t))
@@ -5548,5 +5917,16 @@ if __name__ == "__main__":
         root = tk.Tk()
 
     app = Paintira(root)
-    root.mainloop()
+
+    # Hook: zamiast cichego gubienia błędów rysowania pokaż komunikat
+    def _report_callback_exception(exc, val, tb):
+        msg = "".join(traceback.format_exception(exc, val, tb))
+        try:
+            app.status_label.configure(text=f"BŁĄD: {val}")
+            messagebox.showerror("Błąd rysowania", msg)
+        except Exception:
+            print(msg)
 # Author: Ździsław Dupensztyc
+    
+    root.report_callback_exception = _report_callback_exception
+    root.mainloop()
