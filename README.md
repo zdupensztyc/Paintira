@@ -1,1 +1,1 @@
-https//:paintiraa.github.io/website/
+https://paintiraa.github.io/website/
