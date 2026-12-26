@@ -1,0 +1,5 @@
+# Paintira 1.2 - wymagane pakiety (Python 3.13, testowane)
+PySide6-Essentials==6.12.1
+numpy==2.3.5
+opencv-python-headless==4.12.0.88
+Pillow==13.0.0
